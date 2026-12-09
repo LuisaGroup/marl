@@ -176,6 +176,9 @@ vector<T, BASE_CAPACITY>::~vector() {
 template <typename T, int BASE_CAPACITY>
 vector<T, BASE_CAPACITY>& vector<T, BASE_CAPACITY>::operator=(
     const vector& other) {
+  if (this == &other) {
+    return *this;
+  }
   free();
   reserve(other.size());
   count = other.size();
@@ -189,6 +192,9 @@ template <typename T, int BASE_CAPACITY>
 template <int BASE_CAPACITY_2>
 vector<T, BASE_CAPACITY>& vector<T, BASE_CAPACITY>::operator=(
     const vector<T, BASE_CAPACITY_2>& other) {
+  if (static_cast<const void*>(this) == static_cast<const void*>(&other)) {
+    return *this;
+  }
   free();
   reserve(other.size());
   count = other.size();
@@ -202,6 +208,9 @@ template <typename T, int BASE_CAPACITY>
 template <int BASE_CAPACITY_2>
 vector<T, BASE_CAPACITY>& vector<T, BASE_CAPACITY>::operator=(
     vector<T, BASE_CAPACITY_2>&& other) {
+  if (static_cast<const void*>(this) == static_cast<const void*>(&other)) {
+    return *this;
+  }
   free();
   reserve(other.size());
   count = other.size();
@@ -214,15 +223,28 @@ vector<T, BASE_CAPACITY>& vector<T, BASE_CAPACITY>::operator=(
 
 template <typename T, int BASE_CAPACITY>
 void vector<T, BASE_CAPACITY>::push_back(const T& el) {
-  reserve(count + 1);
-  new (&reinterpret_cast<T*>(elements)[count]) T(el);
+  if (count + 1 > capacity) {
+    // Copy el before growing the vector: reserve() moves the elements to new
+    // storage and destroys the old storage, which el may point into.
+    T copy(el);
+    reserve(count + 1);
+    new (&reinterpret_cast<T*>(elements)[count]) T(std::move(copy));
+  } else {
+    new (&reinterpret_cast<T*>(elements)[count]) T(el);
+  }
   count++;
 }
 
 template <typename T, int BASE_CAPACITY>
 void vector<T, BASE_CAPACITY>::emplace_back(T&& el) {
-  reserve(count + 1);
-  new (&reinterpret_cast<T*>(elements)[count]) T(std::move(el));
+  if (count + 1 > capacity) {
+    // Move el before growing the vector (see push_back()).
+    T moved(std::move(el));
+    reserve(count + 1);
+    new (&reinterpret_cast<T*>(elements)[count]) T(std::move(moved));
+  } else {
+    new (&reinterpret_cast<T*>(elements)[count]) T(std::move(el));
+  }
   count++;
 }
 
@@ -295,6 +317,11 @@ size_t vector<T, BASE_CAPACITY>::size() const {
 }
 
 template <typename T, int BASE_CAPACITY>
+size_t vector<T, BASE_CAPACITY>::cap() const {
+  return capacity;
+}
+
+template <typename T, int BASE_CAPACITY>
 void vector<T, BASE_CAPACITY>::resize(size_t n) {
   reserve(n);
   while (count < n) {
@@ -308,10 +335,10 @@ void vector<T, BASE_CAPACITY>::resize(size_t n) {
 template <typename T, int BASE_CAPACITY>
 void vector<T, BASE_CAPACITY>::reserve(size_t n) {
   if (n > capacity) {
-    capacity = std::max<size_t>(n * 2, 8);
+    auto newCapacity = std::max<size_t>(n * 2, 8);
 
     Allocation::Request request;
-    request.size = sizeof(T) * capacity;
+    request.size = sizeof(T) * newCapacity;
     request.alignment = alignof(T);
     request.usage = Allocation::Usage::Vector;
 
@@ -321,20 +348,26 @@ void vector<T, BASE_CAPACITY>::reserve(size_t n) {
       new (&reinterpret_cast<T*>(grown)[i])
           T(std::move(reinterpret_cast<T*>(elements)[i]));
     }
-    free();
+    // free() destroys the (moved-from) elements and releases the old storage,
+    // emptying the vector; restore the size as the elements now live in the new
+    // storage, and set the new capacity.
+      auto const elementCount = count;
+      free();
+      count = elementCount;
     elements = grown;
     allocation = alloc;
+    capacity = newCapacity;
   }
 }
 
 template <typename T, int BASE_CAPACITY>
 T* vector<T, BASE_CAPACITY>::data() {
-  return elements;
+  return reinterpret_cast<T*>(elements);
 }
 
 template <typename T, int BASE_CAPACITY>
 const T* vector<T, BASE_CAPACITY>::data() const {
-  return elements;
+  return reinterpret_cast<const T*>(elements);
 }
 
 template <typename T, int BASE_CAPACITY>
@@ -342,12 +375,23 @@ void vector<T, BASE_CAPACITY>::free() {
   for (size_t i = 0; i < count; i++) {
     reinterpret_cast<T*>(elements)[i].~T();
   }
-
+  count = 0;
   if (allocation.ptr != nullptr) {
     allocator->free(allocation);
     allocation = {};
-    elements = nullptr;
+    // Move back to the inline buffer so that the vector is in a valid, usable
+    // state again (elements must never point at freed memory).
+    elements = buffer;
+    capacity = BASE_CAPACITY;
   }
+}
+
+// take() takes and returns the last value from the vector (LIFO order).
+template <typename T, int BASE_CAPACITY>
+MARL_NO_EXPORT inline T take(vector<T, BASE_CAPACITY>& v) {
+  auto out = std::move(v.back());
+  v.pop_back();
+  return out;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -492,7 +536,7 @@ typename list<T>::iterator list<T>::emplace_front(Args&&... args) {
   unlink(entry, free);
   link(entry, head);
 
-  new (&entry->data) T(std::forward<T>(args)...);
+  new (&entry->data) T(std::forward<Args>(args)...);
   size_++;
 
   return entry;

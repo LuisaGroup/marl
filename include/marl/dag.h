@@ -183,12 +183,10 @@ void DAGBase<T>::invoke(RunContext* ctx, NodeIndex nodeIdx, WaitGroup* wg) {
         // Schedule while promoting the WaitGroup capture from a pointer
         // reference to a value. This ensures that the WaitGroup isn't dropped
         // while in use.
-        schedule(
-            [=](WaitGroup wg) {
-              invoke(ctx, toInvoke, &wg);
-              wg.done();
-            },
-            *wg);
+        schedule([this, ctx, toInvoke, wg = *wg]() mutable {
+          invoke(ctx, toInvoke, &wg);
+          wg.done();
+        });
       }
       toInvoke = idx;
     }

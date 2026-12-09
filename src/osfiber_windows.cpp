@@ -37,7 +37,13 @@ Allocator::unique_ptr<OSFiber> OSFiber::createFiber(
   auto out = allocator->make_unique<OSFiber>();
   // stackSize is rounded up to the system's allocation granularity (typically
   // 64 KB).
-  out->fiber = CreateFiberEx(stackSize - 1, stackSize, FIBER_FLAG_FLOAT_SWITCH,
+  // Only commit a small part of the stack up-front and let Windows commit the
+  // rest on demand (using the stack guard page) as the fiber actually uses it.
+  // Committing stackSize up-front would commit (nearly) the whole stack for
+  // every fiber, even when it only ever uses a few pages.
+  constexpr size_t maxCommitSize = 64 * 1024;
+  auto commitSize = stackSize < maxCommitSize ? stackSize : maxCommitSize;
+  out->fiber = CreateFiberEx(commitSize, stackSize, FIBER_FLAG_FLOAT_SWITCH,
                              &OSFiber::run, out.get());
   out->target = func;
   MARL_ASSERT(out->fiber != nullptr, "CreateFiberEx() failed with error 0x%x",

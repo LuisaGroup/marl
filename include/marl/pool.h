@@ -163,6 +163,9 @@ void Pool<T>::Loan::reset() {
 
 template <typename T>
 typename Pool<T>::Loan& Pool<T>::Loan::operator=(const Loan& rhs) {
+  if (this == &rhs) {
+    return *this;
+  }
   reset();
   if (rhs.item != nullptr) {
     item = rhs.item;
@@ -174,6 +177,9 @@ typename Pool<T>::Loan& Pool<T>::Loan::operator=(const Loan& rhs) {
 
 template <typename T>
 typename Pool<T>::Loan& Pool<T>::Loan::operator=(Loan&& rhs) {
+  if (this == &rhs) {
+    return *this;
+  }
   reset();
   marl::swap(item, rhs.item);
   marl::swap(storage, rhs.storage);
@@ -304,7 +310,6 @@ BoundedPool<T, N, POLICY>::tryBorrow() const {
     }
     item = storage->free;
     storage->free = storage->free->next;
-    item->pool = this;
   }
   if (POLICY == PoolPolicy::Reconstruct) {
     item->construct();

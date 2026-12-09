@@ -93,9 +93,14 @@ void ConditionVariable::notify_one() {
   }
   {
     marl::lock lock(mutex);
-    if (waiting.size() > 0) {
-      (*waiting.begin())->notify();  // Only wake one fiber.
-      return;
+    // Wake the first fiber that is not already awake: a fiber that has been
+    // notified stays in the waiting list until it resumes and erases itself, and
+    // notifying it again would be a no-op (Fiber::notify() returns false), which
+    // would drop this notification and lose the wakeup.
+    for (auto fiber : waiting) {
+      if (fiber->notify()) {  // Only wake one fiber.
+        return;
+      }
     }
   }
   if (numWaitingOnCondition > 0) {

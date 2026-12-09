@@ -214,8 +214,10 @@ class Scheduler {
     // notify() reschedules the suspended Fiber for execution.
     // notify() is usually only called when the predicate for one or more wait()
     // calls will likely return true.
+    // notify() returns true if the Fiber was woken by this call, or false if the
+    // Fiber was already running or already queued for execution.
     MARL_EXPORT
-    void notify();
+    bool notify();
 
     // id is the thread-unique identifier of the Fiber.
     uint32_t const id;
@@ -340,7 +342,9 @@ class Scheduler {
   // heap allocations.
   using TaskQueue = containers::deque<Task>;
   using FiberQueue = containers::deque<Fiber*>;
-  using FiberSet = containers::unordered_set<Fiber*, PointerHash>;
+  // FiberStack is a LIFO stack of recyclable fibers. Unlike a hash set, it does
+  // not allocate or free on every fiber suspend / resume.
+  using FiberStack = containers::vector<Fiber*, 16>;
 
   // Workers execute Tasks on a single thread.
   // Once a task is started, it may yield to other tasks on the same Worker.
@@ -364,6 +368,15 @@ class Scheduler {
     // tasks have fully finished.
     void stop() MARL_EXCLUDES(work.mutex);
 
+    // signalShutdown() asks the worker to finish all pending tasks and to exit,
+    // without blocking. Use join() to wait for the worker to exit.
+    void signalShutdown() MARL_EXCLUDES(work.mutex);
+
+    // join() blocks until a worker that has been signalled with
+    // signalShutdown() has exited. Does nothing for a single threaded worker,
+    // which is run to completion by signalShutdown().
+    void join() MARL_EXCLUDES(work.mutex);
+
     // wait() suspends execution of the current task until the predicate pred
     // returns true or the optional timeout is reached.
     // See Fiber::wait() for more information.
@@ -383,7 +396,9 @@ class Scheduler {
     void suspend(const TimePoint* timeout) MARL_REQUIRES(work.mutex);
 
     // enqueue(Fiber*) enqueues resuming of a suspended fiber.
-    void enqueue(Fiber* fiber) MARL_EXCLUDES(work.mutex);
+    // Returns true if the fiber was queued by this call, or false if the fiber
+    // was already running or already queued.
+    bool enqueue(Fiber* fiber) MARL_EXCLUDES(work.mutex);
 
     // enqueue(Task&&) enqueues a new, unstarted task.
     void enqueue(Task&& task) MARL_EXCLUDES(work.mutex);
@@ -392,6 +407,17 @@ class Scheduler {
     // If the lock was successful then true is returned, and the caller must
     // call enqueueAndUnlock().
     bool tryLock() MARL_EXCLUDES(work.mutex) MARL_TRY_ACQUIRE(true, work.mutex);
+
+    // tryEnqueue() attempts to enqueue the task onto this worker without
+    // blocking. Returns false if the worker is busy enqueuing on another thread,
+    // or if the worker has been asked to shut down (see signalShutdown()): a
+    // worker that has been asked to shut down may already have drained its queue
+    // and exited, so it must not be given any more work.
+    // The task is only consumed when true is returned.
+    bool tryEnqueue(Task&& task) MARL_EXCLUDES(work.mutex);
+
+    // isShuttingDown() returns true if this worker has been asked to shut down.
+    bool isShuttingDown() const { return shutdown.load(); }
 
     // enqueueAndUnlock() enqueues the task and unlocks the worker.
     // Must only be called after a call to tryLock() which returned true.
@@ -424,6 +450,9 @@ class Scheduler {
     // createWorkerFiber() creates a new fiber that when executed calls
     // run().
     Fiber* createWorkerFiber() MARL_REQUIRES(work.mutex);
+
+    // containsIdleFiber() returns true if the given fiber is in idleFibers.
+    inline bool containsIdleFiber(Fiber*) const;
 
     // switchToFiber() switches execution to the given fiber. The fiber
     // must belong to this worker.
@@ -492,11 +521,11 @@ class Scheduler {
     Fiber* currentFiber = nullptr;
     Thread thread;
     Work work;
-    FiberSet idleFibers;  // Fibers that have completed which can be reused.
+    FiberStack idleFibers;  // Fibers that have completed which can be reused.
     containers::vector<Allocator::unique_ptr<Fiber>, 16>
         workerFibers;  // All fibers created by this worker.
     FastRnd rng;
-    bool shutdown = false;
+    std::atomic<bool> shutdown = {false};
   };
 
   // stealWork() attempts to steal a task from the worker with the given id.
@@ -507,6 +536,10 @@ class Scheduler {
   // The scheduler will prioritize this worker for new tasks to try to prevent
   // it going to sleep.
   void onBeginSpinning(int workerId);
+
+  // setConfigDefaults() returns a copy of the given config with defaults
+  // applied and values clamped to what the Scheduler supports.
+  static Config setConfigDefaults(const Config&);
 
   // setBound() sets the scheduler bound to the current thread.
   static void setBound(Scheduler* scheduler);
@@ -575,9 +608,12 @@ bool Scheduler::Fiber::wait(
     marl::lock& lock,
     const std::chrono::time_point<Clock, Duration>& timeout,
     const Predicate& pred) {
-  using ToDuration = typename TimePoint::duration;
-  using ToClock = typename TimePoint::clock;
-  auto tp = std::chrono::time_point_cast<ToDuration, ToClock>(timeout);
+  // Note: std::chrono::time_point_cast() cannot be used here: it requires both
+  // time_points to use the same clock, so it would only accept timeouts of the
+  // scheduler's own (system) clock. Convert the timeout as a duration instead.
+  auto tp = TimePoint::clock::now() +
+            std::chrono::duration_cast<typename TimePoint::duration>(
+                timeout - Clock::now());
   return worker->wait(lock, &tp, pred);
 }
 
@@ -588,9 +624,10 @@ void Scheduler::Fiber::wait() {
 template <typename Clock, typename Duration>
 bool Scheduler::Fiber::wait(
     const std::chrono::time_point<Clock, Duration>& timeout) {
-  using ToDuration = typename TimePoint::duration;
-  using ToClock = typename TimePoint::clock;
-  auto tp = std::chrono::time_point_cast<ToDuration, ToClock>(timeout);
+  // See the note about time_point_cast() above.
+  auto tp = TimePoint::clock::now() +
+            std::chrono::duration_cast<typename TimePoint::duration>(
+                timeout - Clock::now());
   return worker->wait(&tp);
 }
 

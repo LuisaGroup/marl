@@ -67,14 +67,23 @@ inline void nop() {
 #endif
 }
 
-inline marl::Scheduler::Config setConfigDefaults(
-    const marl::Scheduler::Config& cfgIn) {
-  marl::Scheduler::Config cfg{cfgIn};
-  if (cfg.workerThread.count > 0 && !cfg.workerThread.affinityPolicy) {
-    cfg.workerThread.affinityPolicy = marl::Thread::Affinity::Policy::anyOf(
-        marl::Thread::Affinity::all(cfg.allocator), cfg.allocator);
-  }
-  return cfg;
+// pause() emits the architecture's spin-wait hint. Unlike nop() it tells the
+// processor that this thread is spinning, so it stops speculating deeper, frees
+// its issue slots for a sibling SMT thread and saves power.
+inline void pause() {
+#if defined(_MSC_VER)
+#if defined(_M_ARM64) || defined(_M_ARM)
+  __yield();
+#else
+  _mm_pause();
+#endif
+#elif defined(__x86_64__) || defined(__i386__)
+  __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+  __asm__ __volatile__("yield");
+#else
+  nop();
+#endif
 }
 
 }  // anonymous namespace
@@ -85,6 +94,25 @@ namespace marl {
 // Scheduler
 ////////////////////////////////////////////////////////////////////////////////
 thread_local Scheduler* Scheduler::bound = nullptr;
+
+// setConfigDefaults() returns a copy of the given config with defaults applied
+// and the values clamped to what the Scheduler supports.
+Scheduler::Config Scheduler::setConfigDefaults(const Scheduler::Config& cfgIn) {
+  Scheduler::Config cfg{cfgIn};
+  // workerThreads is a fixed size array of MaxWorkerThreads entries, so the
+  // requested worker thread count must be clamped to that (e.g. a >256 core
+  // machine with Config::allCores()).
+  if (cfg.workerThread.count < 0) {
+    cfg.workerThread.count = 0;
+  } else if (cfg.workerThread.count > int(MaxWorkerThreads)) {
+    cfg.workerThread.count = int(MaxWorkerThreads);
+  }
+  if (cfg.workerThread.count > 0 && !cfg.workerThread.affinityPolicy) {
+    cfg.workerThread.affinityPolicy = marl::Thread::Affinity::Policy::anyOf(
+        marl::Thread::Affinity::all(cfg.allocator), cfg.allocator);
+  }
+  return cfg;
+}
 
 Scheduler* Scheduler::get() {
   MSAN_UNPOISON(&bound, sizeof(Scheduler*));
@@ -166,8 +194,16 @@ Scheduler::~Scheduler() {
 
   // Release all worker threads.
   // This will wait for all in-flight tasks to complete before returning.
+  // Shut down in two phases: first ask *all* the workers to finish, then join
+  // them all. Stopping the workers one-by-one would let the workers that are
+  // still running enqueue() tasks onto a worker that has already exited
+  // (enqueue() routes tasks over all the workers), silently dropping those
+  // tasks - and deadlocking any fiber that waits for one of them.
   for (int i = cfg.workerThread.count - 1; i >= 0; i--) {
-    workerThreads[i]->stop();
+    workerThreads[i]->signalShutdown();
+  }
+  for (int i = cfg.workerThread.count - 1; i >= 0; i--) {
+    workerThreads[i]->join();
   }
   for (int i = cfg.workerThread.count - 1; i >= 0; i--) {
     cfg.allocator->destroy(workerThreads[i]);
@@ -191,8 +227,21 @@ void Scheduler::enqueue(Task&& task) {
       }
 
       auto worker = workerThreads[idx];
-      if (worker->tryLock()) {
-        worker->enqueueAndUnlock(std::move(task));
+      if (worker->isShuttingDown()) {
+        // The worker has been asked to finish (see ~Scheduler()) and may already
+        // have drained its queue and exited, so it must not be given new work.
+        // Hand the task to the currently running worker instead: a worker keeps
+        // draining its own queue until it exits.
+        if (auto current = Worker::getCurrent()) {
+          current->enqueue(std::move(task));
+          return;
+        }
+        // No worker is bound to this thread - enqueue onto the worker anyway
+        // (the worker will run the task if it has not exited yet).
+        worker->enqueue(std::move(task));
+        return;
+      }
+      if (worker->tryEnqueue(std::move(task))) {
         return;
       }
     }
@@ -251,8 +300,8 @@ Scheduler::Fiber* Scheduler::Fiber::current() {
   return worker != nullptr ? worker->getCurrentFiber() : nullptr;
 }
 
-void Scheduler::Fiber::notify() {
-  worker->enqueue(this);
+bool Scheduler::Fiber::notify() {
+  return worker->enqueue(this);
 }
 
 void Scheduler::Fiber::wait(marl::lock& lock, const Predicate& pred) {
@@ -422,12 +471,16 @@ void Scheduler::Worker::start() {
 }
 
 void Scheduler::Worker::stop() {
+  signalShutdown();
+  join();
+}
+
+void Scheduler::Worker::signalShutdown() {
   switch (mode) {
     case Mode::MultiThreaded: {
-      enqueue(Task([this] { 
-        shutdown = true; 
+      enqueue(Task([this] {
+        shutdown = true;
       }, Task::Flags::SameThread));
-      thread.join();
       break;
     }
     case Mode::SingleThreaded: {
@@ -435,6 +488,21 @@ void Scheduler::Worker::stop() {
       shutdown = true;
       runUntilShutdown();
       Worker::current = nullptr;
+      break;
+    }
+    default:
+      MARL_ASSERT(false, "Unknown mode: %d", int(mode));
+  }
+}
+
+void Scheduler::Worker::join() {
+  switch (mode) {
+    case Mode::MultiThreaded: {
+      thread.join();
+      break;
+    }
+    case Mode::SingleThreaded: {
+      // signalShutdown() already ran the single threaded worker to completion.
       break;
     }
     default:
@@ -475,9 +543,11 @@ bool Scheduler::Worker::wait(lock& waitLock,
     // Re-lock to either return due to timeout, or call pred().
     waitLock.lock_no_tsa();
 
-    // Check timeout.
+    // Check timeout. Note that pred() is re-checked (just like
+    // std::condition_variable::wait_until()): the predicate may have become true
+    // after the deadline but before this fiber was resumed.
     if (timeout != nullptr && std::chrono::system_clock::now() >= *timeout) {
-      return false;
+      return pred();
     }
 
     // Spurious wake up. Spin again.
@@ -508,7 +578,7 @@ void Scheduler::Worker::suspend(
     auto to = containers::take(work.fibers);
     ASSERT_FIBER_STATE(to, Fiber::State::Queued);
     switchToFiber(to);
-  } else if (!idleFibers.empty()) {
+  } else if (idleFibers.size() > 0) {
     // There's an old fiber we can reuse, resume that.
     auto to = containers::take(idleFibers);
     ASSERT_FIBER_STATE(to, Fiber::State::Idle);
@@ -528,7 +598,26 @@ bool Scheduler::Worker::tryLock() {
   return work.mutex.try_lock();
 }
 
-void Scheduler::Worker::enqueue(Fiber* fiber) {
+bool Scheduler::Worker::tryEnqueue(Task&& task) {
+  if (!tryLock()) {
+    return false;  // Another thread is enqueuing onto this worker.
+  }
+  if (shutdown) {
+    // The worker has been asked to finish and may already have drained its queue
+    // and exited. Refuse the task so that the caller can route it elsewhere.
+    work.mutex.unlock();
+    return false;
+  }
+  enqueueAndUnlock(std::move(task));
+  return true;
+}
+
+bool Scheduler::Worker::containsIdleFiber(Fiber* fiber) const {
+  return std::find(idleFibers.begin(), idleFibers.end(), fiber) !=
+         idleFibers.end();
+}
+
+bool Scheduler::Worker::enqueue(Fiber* fiber) {
   bool notify = false;
   {
     marl::lock lock(work.mutex);
@@ -537,7 +626,7 @@ void Scheduler::Worker::enqueue(Fiber* fiber) {
     switch (fiber->state) {
       case Fiber::State::Running:
       case Fiber::State::Queued:
-        return;  // Nothing to do here - task is already queued or running.
+        return false;  // Nothing to do here - task is already queued or running.
       case Fiber::State::Waiting:
         work.waiting.erase(fiber);
         break;
@@ -556,6 +645,7 @@ void Scheduler::Worker::enqueue(Fiber* fiber) {
   if (notify) {
     work.added.notify_one();
   }
+  return true;
 }
 
 void Scheduler::Worker::enqueue(Task&& task) {
@@ -674,13 +764,13 @@ void Scheduler::Worker::spinForWork() {
   while (std::chrono::high_resolution_clock::now() - start < duration) {
     for (int i = 0; i < 256; i++)  // Empirically picked magic number!
     {
-      // clang-format off
-      nop(); nop(); nop(); nop(); nop(); nop(); nop(); nop();
-      nop(); nop(); nop(); nop(); nop(); nop(); nop(); nop();
-      nop(); nop(); nop(); nop(); nop(); nop(); nop(); nop();
-      nop(); nop(); nop(); nop(); nop(); nop(); nop(); nop();
-      // clang-format on
-      if (work.num > 0) {
+      // Yield the pipeline to a sibling SMT thread while spinning instead of
+      // burning 32 nop() instructions per poll. The overall spin duration is
+      // unchanged: it is bounded by the deadline above. The counter is polled
+      // with a relaxed load as this loop only needs to eventually observe new
+      // work (it is re-checked with the queue lock held afterwards).
+      pause();
+      if (work.num.load(std::memory_order_relaxed) > 0) {
         return;
       }
     }
@@ -709,14 +799,13 @@ void Scheduler::Worker::runUntilIdle() {
       work.num--;
       auto fiber = containers::take(work.fibers);
       // Sanity checks,
-      MARL_ASSERT(idleFibers.count(fiber) == 0, "dequeued fiber is idle");
+      MARL_ASSERT(!containsIdleFiber(fiber), "dequeued fiber is idle");
       MARL_ASSERT(fiber != currentFiber, "dequeued fiber is currently running");
       ASSERT_FIBER_STATE(fiber, Fiber::State::Queued);
 
       changeFiberState(currentFiber, Fiber::State::Running, Fiber::State::Idle);
-      auto added = idleFibers.emplace(currentFiber).second;
-      (void)added;
-      MARL_ASSERT(added, "fiber already idle");
+      MARL_ASSERT(!containsIdleFiber(currentFiber), "fiber already idle");
+      idleFibers.push_back(currentFiber);
 
       switchToFiber(fiber);
       changeFiberState(currentFiber, Fiber::State::Idle, Fiber::State::Running);
@@ -752,7 +841,7 @@ Scheduler::Fiber* Scheduler::Worker::createWorkerFiber() {
 
 void Scheduler::Worker::switchToFiber(Fiber* to) {
   DBG_LOG("%d: SWITCH(%d -> %d)", (int)id, (int)currentFiber->id, (int)to->id);
-  MARL_ASSERT(to == mainFiber.get() || idleFibers.count(to) == 0,
+  MARL_ASSERT(to == mainFiber.get() || !containsIdleFiber(to),
               "switching to idle fiber");
   auto from = currentFiber;
   currentFiber = to;
