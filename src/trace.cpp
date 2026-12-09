@@ -32,6 +32,13 @@
 
 namespace {
 
+// isTraceWriter is true on the trace writer thread only. The writer thread calls
+// Thread::setName(), which expands to MARL_NAME_THREAD() -> Trace::get(); letting
+// that re-enter get() would make the writer block on the get() initialisation
+// guard (or, worse, reach the post-shutdown branch below and join itself), so
+// the writer is excluded from tracing up front.
+static thread_local bool isTraceWriter = false;
+
 // Chrome traces can choke or error on very large trace files.
 // Limit the number of events created to this number.
 static constexpr int MaxEvents = 100000;
@@ -42,21 +49,76 @@ uint64_t threadFiberID(uint32_t threadID, uint32_t fiberID) {
 
 }  // anonymous namespace
 
+#if defined(MARL_TRACE_TEST_HOOKS)
+// Test-only interleaving hooks (see .kimix_cache/review/marl_misc/
+// p_trace_forced_race.cpp). They make the shutdown/construction interleaving
+// deterministic instead of timing dependent. They are *only* compiled in when
+// MARL_TRACE_TEST_HOOKS is defined, which never happens in a normal build.
+extern "C" {
+void (*marl_trace_test_constructed_hook)(void) = nullptr;
+void (*marl_trace_test_atexit_hook)(void) = nullptr;
+}
+#define MARL_TRACE_TEST_HOOK(hook) \
+  do {                             \
+    if (hook) {                    \
+      hook();                      \
+    }                              \
+  } while (false)
+#else
+#define MARL_TRACE_TEST_HOOK(hook) \
+  do {                             \
+  } while (false)
+#endif
+
 namespace marl {
 
-Trace* Trace::instance = nullptr;
+std::atomic<Trace*> Trace::instance = {nullptr};
 std::atomic<bool> Trace::shutdownRequested = {false};
 
 Trace* Trace::get() {
-  // The Trace is intentionally heap allocated and kept alive until
-  // shutdownAtExit() runs, instead of being a function-local static: the
-  // MARL_NAME_THREAD() / MARL_*_EVENT() macros are called by worker threads
-  // (Thread::setName()) and by the trace writer thread itself, so a caller that
-  // races with the destruction of a function-local static would re-enter an
-  // already-destroyed object. That is undefined behaviour and was observable as
-  // heap corruption / access violations at process exit.
-  static Trace* const trace = (instance = new Trace());
-  if (shutdownRequested.load()) {
+  // The trace writer thread must never trace itself: Thread::setName() inside
+  // the writer would otherwise re-enter this function (see isTraceWriter).
+  if (isTraceWriter) {
+    return nullptr;
+  }
+
+  // Once shutdown has begun, never hand out (and never re-create) an instance:
+  // a caller that arrives during/after process shutdown must see nullptr so
+  // that all the MARL_* macros become no-ops instead of touching a torn-down
+  // writer.
+  if (shutdownRequested.load(std::memory_order_acquire)) {
+    return nullptr;
+  }
+
+  // The Trace is intentionally heap allocated and *never destroyed*, instead of
+  // being a function-local static: the MARL_NAME_THREAD() / MARL_*_EVENT()
+  // macros are called by worker threads (Thread::setName()) and by the trace
+  // writer thread itself, so a caller can race with composition and with
+  // shutdown. A function-local static would either re-enter an already
+  // destroyed object or be re-initialised after its destruction (both UB, both
+  // observed as heap corruption / access violations at process exit). The magic
+  // static below is initialised exactly once and never re-initialised, because
+  // the early return above rejects every call once shutdown has started.
+  //
+  // The constructor spawns the writer thread, so the pointer is published with
+  // release ordering: shutdownAtExit() acquires it.
+  static Trace* const trace = [] {
+    auto newTrace = new Trace();
+    // Test hook: runs *before* the instance is published, i.e. while
+    // shutdownAtExit() would still observe a null instance.
+    MARL_TRACE_TEST_HOOK(marl_trace_test_constructed_hook);
+    instance.store(newTrace, std::memory_order_release);
+    return newTrace;
+  }();
+
+  // Re-check: shutdown may have started while this Trace was being constructed,
+  // in which case it either saw the instance published above (and shut it down),
+  // or it did not, and this construction lost the race. Shut the writer down
+  // here in that case -- it must not outlive the process into CRT teardown.
+  // shutdown() is idempotent and blocking, so both orders are safe and no caller
+  // of this function can return while the writer thread is still running.
+  if (shutdownRequested.load(std::memory_order_acquire)) {
+    trace->shutdown();
     return nullptr;
   }
   return trace;
@@ -66,6 +128,7 @@ Trace::Trace() {
   std::atexit(&Trace::shutdownAtExit);
   nameThread("main");
   thread = std::thread([&] {
+    isTraceWriter = true;  // must precede Thread::setName() (see get())
     Thread::setName("Trace worker");
 
     auto out = std::fstream("chrome.trace", std::ios_base::out);
@@ -96,17 +159,63 @@ Trace::Trace() {
 }
 
 Trace::~Trace() {
-  put(new Shutdown());
-  thread.join();
+  // Not reached for the process-wide instance (it is leaked on purpose, see
+  // shutdownAtExit()). Kept so that a Trace that is not owned by Trace::get()
+  // still stops and joins its writer thread.
+  shutdown();
+}
+
+void Trace::shutdown() {
+  // std::call_once: exactly one caller performs the shutdown, and every other
+  // caller *blocks until it is complete*. The blocking part matters: the atexit
+  // handler and a Trace construction that lost the race may both end up here,
+  // and neither of them may return (and let the CRT tear down) while the writer
+  // thread is still running.
+  //
+  // Invariant: this is never called *on* the writer thread. Trace::get() returns
+  // nullptr for it (isTraceWriter), so the writer never holds a Trace pointer,
+  // and joining it from itself would deadlock (or throw).
+  std::call_once(shutdownOnce, [this] {
+    // Stop accepting events first: producers check `stopped` on entry, so the
+    // window in which a late producer can enqueue into a queue that nobody
+    // drains any more is as small as possible (the event would be leaked, not
+    // corrupted -- the queue outlives the writer because the Trace shell is
+    // never freed).
+    stopped.store(true);
+    // put() does not check `stopped`: the Shutdown event must always be queued
+    // so that the writer flushes the file and returns.
+    put(new Shutdown());
+    if (thread.joinable()) {
+      thread.join();
+    }
+  });
 }
 
 void Trace::shutdownAtExit() {
   // Runs from std::atexit(), i.e. after main() has returned and therefore after
   // the Scheduler has joined its worker threads.
-  shutdownRequested.store(true);
-  auto trace = instance;
-  instance = nullptr;
-  delete trace;  // ~Trace(): writes the Shutdown event and joins the thread
+
+  // Publish the shutdown *before* loading the instance: a Trace construction
+  // that is in flight either publishes itself before the load below (and is shut
+  // down here) or observes shutdownRequested afterwards and shuts itself down in
+  // Trace::get(). Either way the writer thread is joined before the CRT starts
+  // tearing down.
+  shutdownRequested.store(true, std::memory_order_release);
+
+  auto trace = instance.load(std::memory_order_acquire);
+  // Test hook: runs *after* shutdownRequested has been published and the
+  // instance has been loaded, so a test can hold the exiting thread here while
+  // a construction that lost the race shuts its own writer down.
+  MARL_TRACE_TEST_HOOK(marl_trace_test_atexit_hook);
+  if (trace != nullptr) {
+    trace->shutdown();  // queue Shutdown, flush() and join the writer thread
+  }
+
+  // The Trace shell is deliberately leaked: deleting it here would be a
+  // use-after-free for any thread that obtained the pointer from Trace::get()
+  // before shutdownRequested was set and is still touching its members. Its
+  // remaining queued events (and the std::thread handle, which is already
+  // joined) are leaked with it, at process exit, on purpose.
 }
 
 void Trace::nameThread(const char* fmt, ...) {

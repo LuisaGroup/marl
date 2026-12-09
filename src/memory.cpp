@@ -36,10 +36,6 @@ inline size_t pageSize() {
   return kPageSize;
 }
 inline void* allocatePages(size_t count) {
-  if (count > SIZE_MAX / pageSize()) {
-    MARL_ASSERT(false, "Requested page count %d overflows", int(count));
-    return nullptr;
-  }
   auto mapping = mmap(nullptr, count * pageSize(), PROT_READ | PROT_WRITE,
                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   MARL_ASSERT(mapping != MAP_FAILED, "Failed to allocate %d pages", int(count));
@@ -49,13 +45,6 @@ inline void* allocatePages(size_t count) {
   return mapping;
 }
 inline void freePages(void* ptr, size_t count) {
-  if (ptr == nullptr) {
-    return;
-  }
-  if (count > SIZE_MAX / pageSize()) {
-    MARL_ASSERT(false, "Requested page count %d overflows", int(count));
-    return;
-  }
   auto res = munmap(ptr, count * pageSize());
   (void)res;
   MARL_ASSERT(res == 0, "Failed to free %d pages at %p", int(count), ptr);
@@ -83,10 +72,6 @@ inline size_t pageSize() {
   return kPageSize;
 }
 inline void* allocatePages(size_t count) {
-  if (count > SIZE_MAX / kPageSize) {
-    MARL_ASSERT(false, "Requested page count %d overflows", int(count));
-    return nullptr;
-  }
   auto length = count * kPageSize;
   zx_handle_t vmo;
   if (zx_vmo_create(length, 0, &vmo) != ZX_OK) {
@@ -105,9 +90,6 @@ inline void* allocatePages(size_t count) {
   return reinterpret_cast<void*>(reservation);
 }
 inline void freePages(void* ptr, size_t count) {
-  if (ptr == nullptr) {
-    return;
-  }
   auto length = count * kPageSize;
   zx_status_t status = zx_vmar_unmap(zx_vmar_root_self(),
                                      reinterpret_cast<zx_vaddr_t>(ptr), length);
@@ -140,10 +122,6 @@ inline size_t pageSize() {
   return size;
 }
 inline void* allocatePages(size_t count) {
-  if (count > SIZE_MAX / pageSize()) {
-    MARL_ASSERT(false, "Requested page count %d overflows", int(count));
-    return nullptr;
-  }
   auto mapping = VirtualAlloc(nullptr, count * pageSize(),
                               MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
   MARL_ASSERT(mapping != nullptr, "Failed to allocate %d pages", int(count));
@@ -151,9 +129,6 @@ inline void* allocatePages(size_t count) {
 }
 inline void freePages(void* ptr, size_t count) {
   (void)count;
-  if (ptr == nullptr) {
-    return;
-  }
   auto res = VirtualFree(ptr, 0, MEM_RELEASE);
   (void)res;
   MARL_ASSERT(res != 0, "Failed to free %d pages at %p", int(count), ptr);
@@ -221,8 +196,11 @@ void* pagedMalloc(size_t alignment,
   (void)alignment;
   auto numRequestedPages = numPagesFor(size);
   auto numGuardPages = size_t(guardLow ? 1 : 0) + size_t(guardHigh ? 1 : 0);
-  if (numRequestedPages > SIZE_MAX - numGuardPages) {
-    MARL_ASSERT(false, "Requested page count overflows");
+  // Neither the page count nor the byte count may wrap for sizes close to SIZE_MAX.
+  const auto maxPages = SIZE_MAX / pageSize();
+  if (numRequestedPages > maxPages || numGuardPages > maxPages - numRequestedPages) {
+    MARL_ASSERT(false, "Requested %d pages plus %d guard pages overflows",
+                int(numRequestedPages), int(numGuardPages));
     return nullptr;
   }
   auto numTotalPages = numRequestedPages + numGuardPages;

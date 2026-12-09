@@ -158,14 +158,30 @@ class Trace {
     void write(std::ostream& out) const override;
   };
 
-  // shutdownAtExit() tears down the process-wide Trace instance. It is
-  // registered with std::atexit() by the constructor, because the instance is
-  // deliberately not a function-local static (see Trace::get() in trace.cpp).
+  // shutdown() stops accepting new events, enqueues the Shutdown event and
+  // joins (flushes) the writer thread. It is idempotent *and blocking*: when
+  // two threads race into it (the atexit handler and a Trace construction that
+  // lost the race against shutdownRequested), the loser waits for the winner to
+  // finish the join instead of returning while a writer thread is still alive.
+  void shutdown();
+
+  // shutdownAtExit() is registered with std::atexit() by the constructor. It
+  // publishes shutdownRequested, visits Trace::instance and shuts it down, then
+  // *intentionally leaks* the Trace shell: a thread that already obtained the
+  // pointer from Trace::get() must never observe a destroyed object (see
+  // trace.cpp).
   static void shutdownAtExit();
 
-  // instance is the process-wide Trace, or nullptr once SHUTDOWN has been
-  // requested. Owned by Trace::get().
-  static Trace* instance;
+  // instance is the process-wide Trace once Trace::get() has constructed it. It
+  // is never destroyed and never cleared (see shutdownAtExit()). It is atomic
+  // because Trace::get() publishes it from the constructing thread while
+  // shutdownAtExit() reads it from the exiting thread.
+  static std::atomic<Trace*> instance;
+  // shutdownRequested is published (release) by shutdownAtExit() *before* it
+  // loads instance, so a Trace construction that is in flight either becomes
+  // visible to shutdownAtExit() or observes shutdownRequested and shuts itself
+  // down. Afterwards Trace::get() returns nullptr and never constructs a new
+  // instance.
   static std::atomic<bool> shutdownRequested;
 
   uint64_t timestamp();  // in microseconds
@@ -193,6 +209,9 @@ class Trace {
       std::chrono::high_resolution_clock::now();
   std::thread thread;
   std::atomic<bool> stopped = {false};
+  // shutdownOnce makes shutdown() run exactly once and makes concurrent callers
+  // wait for it to complete (std::call_once blocks the losers).
+  std::once_flag shutdownOnce;
 };
 
 Trace::ScopedEvent::ScopedEvent(const char* fmt, ...) : trace(Trace::get()) {

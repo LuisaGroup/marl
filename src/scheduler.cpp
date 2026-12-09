@@ -171,7 +171,10 @@ Scheduler::Scheduler(const Config& config)
       workerThreads{},
       singleThreadedWorkers(config.allocator) {
   for (size_t i = 0; i < spinningWorkers.size(); i++) {
-    spinningWorkers[i] = -1;
+    // SpinningWorkerSlot's default member initializer already clears each slot;
+    // this is kept explicit so that a change to that initializer cannot leave a
+    // stale spin hint behind.
+    spinningWorkers[i].value.store(-1, std::memory_order_relaxed);
   }
   for (int i = 0; i < cfg.workerThread.count; i++) {
     workerThreads[i] =
@@ -216,14 +219,42 @@ void Scheduler::enqueue(Task&& task) {
     return;
   }
   if (cfg.workerThread.count > 0) {
+    // Number of consecutive attempts that failed to place the task on any
+    // worker. Used to back off (see the end of the loop) instead of hammering
+    // the same contended cache lines and worker mutexes.
+    unsigned int failedAttempts = 0;
     while (true) {
       // Prioritize workers that have recently started spinning.
-      auto i = --nextSpinningWorkerIdx % spinningWorkers.size();
-      auto idx = spinningWorkers[i].exchange(-1);
-      if (idx < 0) {
+      // The cursor is a pure round-robin hint, hence the relaxed orderings: it
+      // orders no other memory.
+      auto i = (nextSpinningWorkerIdx.fetch_sub(1, std::memory_order_relaxed) -
+                1) %
+               spinningWorkers.size();
+      auto& hint = spinningWorkers[i].value;
+      // Read the hint with a plain load first: the common case for coarse tasks
+      // is that no worker is spinning, and then enqueue() must not take
+      // exclusive ownership of this cache line just to store -1 back into it.
+      // The compare-exchange preserves the "at most one enqueue() consumes the
+      // hint" semantics of the exchange() this replaces.
+      int spinning = hint.load(std::memory_order_relaxed);
+      if (spinning >= 0 &&
+          !hint.compare_exchange_strong(spinning, -1,
+                                        std::memory_order_relaxed,
+                                        std::memory_order_relaxed)) {
+        // Another enqueue() took (or replaced) the hint first.
+        spinning = -1;
+      }
+
+      unsigned int idx;
+      if (spinning < 0) {
         // If a spinning worker couldn't be found, round-robin the
         // workers.
-        idx = nextEnqueueIndex++ % cfg.workerThread.count;
+        idx = nextEnqueueIndex.fetch_add(1, std::memory_order_relaxed) %
+              static_cast<unsigned int>(cfg.workerThread.count);
+      } else {
+        // onBeginSpinning() only ever publishes multi-threaded worker ids, so
+        // the hint is in [0, workerThread.count).
+        idx = static_cast<unsigned int>(spinning);
       }
 
       auto worker = workerThreads[idx];
@@ -243,6 +274,21 @@ void Scheduler::enqueue(Task&& task) {
       }
       if (worker->tryEnqueue(std::move(task))) {
         return;
+      }
+      // The chosen worker was busy enqueuing on another thread (or is shutting
+      // down, which is re-checked above on the next round), so try again. Back
+      // off first: retrying immediately only re-runs the same atomic RMWs and
+      // try_lock()es against the thread that is currently holding the worker
+      // lock. This delays the retry but does not change which worker the task is
+      // routed to, nor the shutdown handling above.
+      if (++failedAttempts > 4) {
+        if (failedAttempts < 64) {
+          pause();
+        } else {
+          // Contended for a long time: let the thread that holds the worker
+          // lock run before trying again.
+          std::this_thread::yield();
+        }
       }
     }
   } else {
@@ -273,8 +319,11 @@ bool Scheduler::stealWork(Worker* thief, uint64_t from, Task& out) {
 }
 
 void Scheduler::onBeginSpinning(int workerId) {
-  auto idx = nextSpinningWorkerIdx++ % spinningWorkers.size();
-  spinningWorkers[idx] = workerId;
+  // See Scheduler::enqueue(): both the cursor and the slot are write-only hints
+  // for the enqueue path, so relaxed orderings are sufficient.
+  auto idx = nextSpinningWorkerIdx.fetch_add(1, std::memory_order_relaxed) %
+             spinningWorkers.size();
+  spinningWorkers[idx].value.store(workerId, std::memory_order_relaxed);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

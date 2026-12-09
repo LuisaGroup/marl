@@ -56,6 +56,20 @@ class Event {
 
 
   // signal() signals the event, possibly unblocking a call to wait().
+  //
+  // If the event has dependents (see any()), the signal is propagated to them:
+  // each dependent is marked as signalled before *its own* waiters are woken
+  // (dependents deepest first), and the waiters of this event are woken last, so
+  // a wait() that is released by this call does not observe a dependent of this
+  // event as unsignalled because the propagation is still in flight.
+  //
+  // That ordering is per dependency graph; it is not a global barrier. In
+  // particular, the state observed through isSignalled()/test(), through a
+  // spurious wake-up of wait(), or through a *sibling* event of the same any()
+  // group is not ordered against this propagation, and sibling branches of a
+  // graph need not be transitively complete with respect to each other: a thread
+  // that observes one branch as signalled may still observe another branch of
+  // the same graph as unsignalled.
   MARL_NO_EXPORT inline void signal() const;
 
   // clear() clears the signaled state.
@@ -101,6 +115,18 @@ class Event {
 
   // any returns an event that is automatically signalled whenever any of the
   // events in the list are signalled.
+  //
+  // The returned event holds only weak references to the events in the list, and
+  // those events hold only a weak reference back to the returned event. The
+  // caller must therefore keep the returned Event alive for as long as it wants
+  // to observe the sources: a destroyed any() event is silently dropped from its
+  // sources, and signalling a source after that has no observable effect.
+  //
+  // A source that is already signalled signals the returned event before any()
+  // returns.
+  //
+  // See signal() for the (non-atomic) ordering between signalling a source and
+  // its dependents.
   template <typename Iterator>
   MARL_NO_EXPORT inline static Event any(Mode mode,
                                          const Iterator& begin,
@@ -109,6 +135,7 @@ class Event {
   // any returns an event that is automatically signalled whenever any of the
   // events in the list are signalled.
   // This overload defaults to using the Auto mode.
+  // See the mode overload above for the lifetime and ordering notes.
   template <typename Iterator>
   MARL_NO_EXPORT inline static Event any(const Iterator& begin,
                                          const Iterator& end);
@@ -130,14 +157,25 @@ class Event {
     MARL_NO_EXPORT inline bool wait_until(
         const std::chrono::time_point<Clock, Duration>& timeout);
 
-    // Deps is the stack of dependents that signal() still has to signal.
+    // DepsList holds the events that depend on this one (see Event::any()).
+    static constexpr int DepsBaseCapacity = 1;
+    using DepsList =
+        containers::vector<marl::weak_ptr<Shared>, DepsBaseCapacity>;
+
+    // Deps is a stack of dependents that signal() still has to signal.
     using Deps = containers::vector<marl::shared_ptr<Shared>, 4>;
 
-    // signalSelfLocked() marks this event as signalled and wakes its waiters.
+    // signalSelfLocked() marks this event as signalled.
     // Returns true if the event transitioned from the unsignalled to the
     // signalled state; false if it was already signalled.
+    // The waiters are woken by notifyWaitersLocked(), which signal() calls after
+    // the dependents have been signalled.
     // mutex must be held.
     MARL_NO_EXPORT inline bool signalSelfLocked();
+
+    // notifyWaitersLocked() wakes the waiters of this event.
+    // mutex must be held.
+    MARL_NO_EXPORT inline void notifyWaitersLocked();
 
     // addDependentLocked() registers a dependent event (see Event::any()).
     // mutex must be held.
@@ -152,14 +190,24 @@ class Event {
     // ones onto out. mutex must be held.
     MARL_NO_EXPORT inline void snapshotDepsLocked(Deps& out);
 
+    // releaseUnusedDepsCapacityLocked() releases the heap storage that deps grew
+    // to once no dependent is left, so that a long lived event does not keep the
+    // peak capacity of a burst of short lived any() events. The container keeps
+    // its allocator (it is a const member and is never reassigned).
+    // mutex must be held.
+    MARL_NO_EXPORT inline void releaseUnusedDepsCapacityLocked();
+
     marl::mutex mutex;
     ConditionVariable cv;
-    // deps holds the dependents of this event (see Event::any()).
+    // deps holds the events that depend on this one (see Event::any()).
     // Weak references are used on purpose: an event must not keep the events
     // that depend on it alive. An any() event is typically short lived, while
     // the events it depends on may live for the lifetime of the process, so
     // strong references would leak every any() event ever created.
-    containers::vector<marl::weak_ptr<Shared>, 1> deps;
+    // Expired entries are pruned by pruneDepsLocked()/snapshotDepsLocked(), and
+    // the heap buffer is released once the list is empty (see
+    // releaseUnusedDepsCapacityLocked()).
+    DepsList deps;
     // liveDeps is the number of entries in deps that were alive when the list
     // was last scanned. It is used to amortize the pruning of dependents: deps
     // is only rescanned once it has grown to at least twice this size, which
@@ -190,19 +238,34 @@ class WeakEvent
 };
 
 Event::Shared::Shared(Allocator* allocator, Mode mode, bool initialState)
-    : cv(allocator), mode(mode), signalled(initialState) {}
+    : cv(allocator), deps(allocator), mode(mode), signalled(initialState) {}
 
 bool Event::Shared::signalSelfLocked() {
   if (signalled) {
     return false;
   }
   signalled = true;
+  return true;
+}
+
+void Event::Shared::notifyWaitersLocked() {
   if (mode == Mode::Auto) {
     cv.notify_one();
   } else {
     cv.notify_all();
   }
-  return true;
+}
+
+void Event::Shared::releaseUnusedDepsCapacityLocked() {
+  // An empty dependents list must not keep the heap buffer it grew to its peak
+  // size with: a long lived event that is shared by a burst of short lived any()
+  // events would otherwise retain that many weak references forever. Assigning an
+  // empty container releases the buffer (free() resets the container to its
+  // inline storage) while keeping the container's allocator, which is a const
+  // member and is never reassigned.
+  if (liveDeps == 0 && deps.cap() > size_t(DepsBaseCapacity)) {
+    deps = DepsList();
+  }
 }
 
 void Event::Shared::pruneDepsLocked() {
@@ -220,6 +283,7 @@ void Event::Shared::pruneDepsLocked() {
     deps.pop_back();
   }
   liveDeps = live;
+  releaseUnusedDepsCapacityLocked();
 }
 
 void Event::Shared::addDependentLocked(
@@ -254,6 +318,7 @@ void Event::Shared::snapshotDepsLocked(Deps& out) {
     deps.pop_back();
   }
   liveDeps = live;
+  releaseUnusedDepsCapacityLocked();
   // Reverse the snapshot so that popping the stack signals the dependents in
   // registration order, which is the order the former recursive implementation
   // used.
@@ -261,34 +326,65 @@ void Event::Shared::snapshotDepsLocked(Deps& out) {
 }
 
 void Event::Shared::signal() {
-  // The dependents are signalled iteratively, and outside of this event's mutex:
+  // The dependents are signalled iteratively, and without ever holding two event
+  // mutexes at the same time:
   // - An any() chain can be arbitrarily long, and recursing through it would
   //   consume the (usually small) fiber stack.
   // - Holding this event's mutex while acquiring the mutex of a dependent nests
   //   one lock inside the other, so two dependency graphs that are signalled
   //   concurrently in opposite orders can deadlock.
-  Deps pending;
+  //
+  // Propagation happens in two phases: first every reachable dependent is moved
+  // to the signalled state, then the waiters are woken, deepest dependent first
+  // and this event's own waiters last. A waiter that is woken by this signal
+  // therefore observes the whole dependency graph signalled, which is the
+  // ordering the former (recursive, nested-lock) implementation provided.
+  Deps pending;  // dependents that still have to be signalled
   {
     marl::lock lock(mutex);
     if (!signalSelfLocked()) {
       return;
     }
-    if (deps.size() > 0) {
+    if (deps.size() == 0) {
       // Fast path for events that nothing depends on (latches, wait groups,
-      // plain events, ...): skip the snapshot entirely.
-      snapshotDepsLocked(pending);
+      // plain events, ...): nothing to propagate, wake the waiters right away.
+      notifyWaitersLocked();
+      return;
     }
+    snapshotDepsLocked(pending);
   }
+  // Dependents whose own dependents still have to be woken, in depth-first
+  // pre-order. Dependents without dependents (the common case: any() over plain
+  // events) are woken right away, without a second lock acquisition.
+  Deps signalled;
   while (pending.size() > 0) {
     auto dependent = containers::take(pending);
     marl::lock lock(dependent->mutex);
     if (!dependent->signalSelfLocked()) {
       continue;
     }
+    const size_t numPending = pending.size();
     if (dependent->deps.size() > 0) {
       dependent->snapshotDepsLocked(pending);
     }
+    if (pending.size() == numPending) {
+      // Nothing depends on this dependent, so its subtree is complete.
+      dependent->notifyWaitersLocked();
+    } else {
+      signalled.emplace_back(std::move(dependent));
+    }
   }
+  // Wake the dependents deepest first: `signalled` holds the dependents in
+  // depth-first pre-order, so walking it backwards wakes every event after the
+  // events that depend on it.
+  for (size_t i = signalled.size(); i-- > 0;) {
+    auto& dependent = signalled[i];
+    marl::lock lock(dependent->mutex);
+    dependent->notifyWaitersLocked();
+  }
+  // Wake this event's waiters last: the dependents are signalled by now.
+  marl::lock lock(mutex);
+  notifyWaitersLocked();
 }
 
 void Event::Shared::wait() {

@@ -130,16 +130,32 @@ class Thread {
 
   MARL_EXPORT Thread() = default;
 
+  // Thread(Thread&&) takes ownership of rhs's thread; rhs is left empty.
   MARL_EXPORT Thread(Thread&&);
 
+  // operator=(Thread&&) takes ownership of rhs's thread; rhs is left empty.
+  //
+  // If this Thread already owns a thread, that thread is joined before it is
+  // replaced (exactly like ~Thread()), so the assignment may block until that
+  // thread completes. Self move-assignment is a no-op.
   MARL_EXPORT Thread& operator=(Thread&&);
 
   // Start a new thread using the given affinity that calls func.
   MARL_EXPORT Thread(Affinity&& affinity, Func&& func);
 
+  // ~Thread() destroys this object.
+  //
+  // If the Thread still owns a thread that has not been joined, that thread is
+  // joined here, so the destructor blocks until the thread completes (on POSIX and
+  // Windows alike). Destroying the calling thread's own Thread would deadlock, so
+  // that case detaches the thread instead and intentionally leaks its state, with a
+  // warning.
   MARL_EXPORT ~Thread();
 
-  // join() blocks until the thread completes.
+  // join() blocks until the thread completes, then releases the thread's OS
+  // resources; the Thread is left empty. join() on an empty Thread asserts in debug
+  // builds and is a no-op otherwise. Joining the calling thread itself detaches and
+  // leaks it (see ~Thread()).
   MARL_EXPORT void join();
 
   // setName() sets the name of the currently executing thread for displaying

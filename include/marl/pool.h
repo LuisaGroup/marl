@@ -301,17 +301,18 @@ void BoundedPool<T, N, POLICY>::borrow(size_t n, const F& f) const {
   if (n == 0) {
     return;
   }
-  // A bounded pool only ever owns N items, so a request for more than that can
-  // never be satisfied: fail loudly instead of blocking forever below.
+  // A bounded pool only ever owns N items, so a request for more than N can
+  // never be satisfied. borrow() returns void and this header is usable with
+  // exceptions disabled, so there is no way to report the impossible request:
+  // this is a deliberate fail-fast policy. It aborts with a diagnostic in BOTH
+  // debug and release builds (marl::fatal() is unconditional, unlike MARL_ASSERT)
+  // instead of blocking forever in returned.wait() below, which is what this
+  // used to do. Callers must never request more items than the pool owns.
   if (n > static_cast<size_t>(N)) {
-    MARL_ASSERT(false,
-                "BoundedPool::borrow() count (%zu) exceeds the pool capacity "
-                "(%d)",
-                n, int(N));
     marl::fatal(
         "BoundedPool::borrow() count (%zu) exceeds the pool capacity (%d)\n", n,
         int(N));
-    return;
+    return;  // marl::fatal() is not declared [[noreturn]].
   }
   // Keep the storage alive: as no lock is held across f(), the callback is free
   // to drop the last reference to the pool that owns this storage.
@@ -326,6 +327,8 @@ void BoundedPool<T, N, POLICY>::borrow(size_t n, const F& f) const {
     marl::lock lock(storage->mutex);
     storage->returned.wait(lock, [&] { return storage->freeCount >= n; });
     for (size_t i = 0; i < n; i++) {
+      MARL_ASSERT(storage->free != nullptr,
+                  "BoundedPool free list out of sync with freeCount");
       auto item = storage->free;
       storage->free = item->next;
       item->next = batch;
@@ -345,10 +348,18 @@ void BoundedPool<T, N, POLICY>::borrow(size_t n, const F& f) const {
       }
     }
   } putBack{storage.get(), batch};
-  // From here on no lock is held: constructing an item, invoking the callback
-  // and dropping a Loan (which returns the item to the pool) each take the
-  // storage mutex on their own, so the callback may drop loans, take the lock
-  // or borrow from this same pool re-entrantly without self-deadlocking.
+  // From here on no lock is held, so nothing below can self-deadlock on the
+  // storage mutex: dropping a Loan (which returns its item to this pool),
+  // constructing an item and invoking the callback each take that mutex on their
+  // own, and the callback may therefore drop loans or borrow from this same pool
+  // re-entrantly.
+  //
+  // That is a *lock* guarantee, not a resource guarantee: this call has already
+  // reserved all n items, so a re-entrant borrow is only satisfiable out of
+  // whatever is still free. Asking for more than that blocks on this pool until
+  // enough items come back - forever if the asking callback is itself the only
+  // holder of the missing items. A callback must not reserve items it then
+  // re-borrows.
   while (batch != nullptr) {
     auto item = batch;
     if (POLICY == PoolPolicy::Reconstruct) {
@@ -381,6 +392,11 @@ BoundedPool<T, N, POLICY>::tryBorrow() const {
 
 template <typename T, int N, PoolPolicy POLICY>
 void BoundedPool<T, N, POLICY>::Storage::pushFree(Item* item) {
+  // freeCount must mirror the free list: more than N entries means an item was
+  // returned twice (or was never taken from the list in the first place).
+  MARL_ASSERT(freeCount < static_cast<size_t>(N),
+              "BoundedPool free count overflow (%zu of %d) - item returned twice?",
+              freeCount, int(N));
   item->next = free;
   free = item;
   freeCount++;

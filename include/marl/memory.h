@@ -103,6 +103,35 @@ struct Allocation {
 
 // Allocator is an interface to a memory allocator.
 // Marl provides a default implementation with Allocator::Default.
+//
+// Custom allocators - API and ABI contract
+// ----------------------------------------
+// Allocator is polymorphic: allocate() and free() are virtual, and every marl
+// allocation is dispatched through the Allocator* it was given (Allocator::create/
+// make_unique/make_shared, containers::vector/list, StlAllocator,
+// ConditionVariable/WaitGroup/Scheduler internals, OSFiber stacks, ...). A derived
+// allocator is therefore actually used - before the virtualisation it was silently
+// ignored and the base implementation allocated the memory.
+//
+// Two rules follow from that:
+//
+//  1. allocate() and free() are a *matched pair*: override both, or override
+//     neither. An allocator that overrides only one of them pairs its own
+//     allocate() with the base class' free() (or vice versa), so memory is handed
+//     out by one allocator and released by another. The Allocation returned by
+//     allocate() - ptr, request.size, request.alignment, request.useGuards - is
+//     passed back to free() verbatim, so derived implementations must keep those
+//     fields intact (see Allocator::Deleter, containers::vector and StlAllocator
+//     for how requests are reconstructed on the free path).
+//
+//  2. Allocator's vtable is part of marl's ABI. Adding or removing virtuals changes
+//     the vtable layout and the object size, so everything that includes
+//     marl/memory.h - marl itself (the marl DLL/object library) *and* every
+//     consumer - must be rebuilt against the same headers. Mixing objects built
+//     before and after this change is not supported: allocate()/free() would be
+//     dispatched through a vtable with a different layout, and an
+//     Allocator::Deleter created by one side would call into a slot the other side
+//     never emitted. There is no ABI compatibility shim.
 class Allocator {
  public:
   // The default allocator. Initialized with an implementation that allocates
@@ -127,21 +156,19 @@ class Allocator {
   template <typename T>
   using unique_ptr = marl::unique_ptr<T, Deleter>;
 
-  // Virtual so that a derived Allocator is destroyed correctly through an
-  // Allocator* (allocate()/free() are virtual, see below).
+  // Virtual destructor: a derived Allocator must be destroyed correctly through an
+  // Allocator* (see the ABI notes above).
   virtual ~Allocator() = default;
 
   // allocate() allocates memory from the allocator.
   // The returned Allocation::request field must be equal to the Request
   // parameter.
-  // allocate() and free() are virtual so that an Allocator supplied to marl
-  // (Config::allocator, WaitGroup's, ConditionVariable's, ... *) is actually
-  // used for the allocations marl makes on the caller's behalf, instead of
-  // silently falling back to the default implementation.
+  // Must be overridden together with free() - see the contract above.
   MARL_EXPORT virtual Allocation allocate(const Allocation::Request&);
 
   // free() frees the memory returned by allocate().
   // The Allocation must have all fields equal to those returned by allocate().
+  // Must be overridden together with allocate() - see the contract above.
   MARL_EXPORT virtual void free(const Allocation&);
 
   // create() allocates and constructs an object of type T, respecting the

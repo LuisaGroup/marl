@@ -29,6 +29,8 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>     // uintptr_t
+#include <functional>  // std::hash<std::thread::id>
 
 #include <thread>
 
@@ -291,6 +293,9 @@ class Scheduler {
   // Maximum number of worker threads.
   static constexpr size_t MaxWorkerThreads = 256;
 
+  // PointerHash hashes both raw pointers (WaitingFibers::fibers) and
+  // std::thread::id (SingleThreadedWorkers::byTid), for which the name is
+  // historical.
   struct PointerHash {
     using is_transparent = void;
     size_t operator()(const void* ptr) const noexcept {
@@ -298,12 +303,12 @@ class Scheduler {
       return std::hash<uintptr_t>{}(reinterpret_cast<uintptr_t>(ptr));
     }
     size_t operator()(const std::thread::id& id) const noexcept {
-        static_assert(sizeof(id) == sizeof(uintptr_t) || sizeof(id) == sizeof(uint32_t), "std::thread::id size unexpected");
-        if constexpr (sizeof(id) == sizeof(uintptr_t)) {
-          return std::hash<uintptr_t>{}(reinterpret_cast<const uintptr_t&>(id));
-        } else {
-          return std::hash<uint32_t>{}(reinterpret_cast<const uint32_t&>(id));
-        }
+      // std::thread::id is an opaque class with an unspecified representation,
+      // so reinterpreting it as an integer - as this used to do - is both a
+      // strict aliasing violation and a dependency on that representation.
+      // std::hash<std::thread::id> is the portable way to turn an id into a
+      // size_t, and is guaranteed to be provided for the key type.
+      return std::hash<std::thread::id>{}(id);
     }
   };
 
@@ -505,9 +510,47 @@ class Scheduler {
       inline void wait(F&&) MARL_REQUIRES(mutex);
     };
 
+    // mix64() is the splitmix64 finalizer (Steele/Lea/Flood, "Fast Splittable
+    // Pseudorandom Number Generators"): a bijective 64-bit mixer with a full
+    // avalanche, so that every input bit affects every output bit. It is used to
+    // turn the weak per-worker entropy below into an independent RNG seed.
+    static inline uint64_t mix64(uint64_t z) {
+      z += 0x9e3779b97f4a7c15ull;
+      z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+      z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+      return z ^ (z >> 31);
+    }
+
+    // makeRngSeed() returns a non-zero, well mixed seed for the work-stealing RNG
+    // of a worker (see FastRnd). The workers are created back to back by the
+    // Scheduler constructor, so the clock on its own can hand the same seed to
+    // several of them - they would then pick the same steal victim in lockstep,
+    // which concentrates the steal attempts on one victim queue instead of
+    // spreading them. The worker id and the address of the Worker (which also
+    // differs between library instances in one process) are folded in as well, and
+    // the result is passed through splitmix64 so that a one-bit difference in any
+    // of them changes the whole state.
+    static inline uint64_t makeRngSeed(uint32_t workerId, const void* self) {
+      const auto ticks = static_cast<uint64_t>(
+          std::chrono::steady_clock::now().time_since_epoch().count());
+      uint64_t h = reinterpret_cast<uintptr_t>(self);
+      h ^= (static_cast<uint64_t>(workerId) + 1) * 0x9e3779b97f4a7c15ull;
+      h ^= ticks;
+      h = mix64(h);
+      // xorshift has a fixed point at zero (it would return 0 forever), so the
+      // seed must never be zero. A zero mix is unreachable in practice, but the
+      // fallback keeps the invariant unconditional.
+      return h != 0 ? h : 0x9e3779b97f4a7c15ull;
+    }
+
     // https://en.wikipedia.org/wiki/Xorshift
     class FastRnd {
      public:
+      // The state must be seeded explicitly: it must be non-zero and different
+      // for every worker (see makeRngSeed()).
+      inline explicit FastRnd(uint64_t seed) : x(seed) {
+        MARL_ASSERT(x != 0, "FastRnd state must be non-zero");
+      }
       inline uint64_t operator()() {
         x ^= x << 13;
         x ^= x >> 7;
@@ -516,7 +559,7 @@ class Scheduler {
       }
 
      private:
-      uint64_t x = std::chrono::system_clock::now().time_since_epoch().count();
+      uint64_t x;
     };
 
     // The current worker bound to the current thread.
@@ -531,7 +574,9 @@ class Scheduler {
     FiberStack idleFibers;  // Fibers that have completed which can be reused.
     containers::vector<Allocator::unique_ptr<Fiber>, 16>
         workerFibers;  // All fibers created by this worker.
-    FastRnd rng;
+    // The RNG used to pick steal victims is seeded from the worker id, the address
+    // of this Worker and the clock - see makeRngSeed().
+    FastRnd rng{makeRngSeed(id, this)};
     std::atomic<bool> shutdown = {false};
   };
 
@@ -557,11 +602,43 @@ class Scheduler {
   // The immutable configuration used to build the scheduler.
   const Config cfg;
 
-  marl::array<std::atomic<int>, 8> spinningWorkers;
-  std::atomic<unsigned int> nextSpinningWorkerIdx = {0x8000000};
+  // Cache line size used to give each of the cross-thread scheduler counters a
+  // cache line of its own. A literal 64 is used rather than
+  // std::hardware_destructive_interference_size because MSVC does not provide the
+  // latter and because GCC/Clang make it depend on -march, so the value - and
+  // therefore the layout - could differ between the TUs that include this header.
+  // 64 bytes is correct for x86-64, AArch64 and the 64-bit RISC-V/PPC targets.
+  //
+  // Note: the padding below changes sizeof(Scheduler) (about +650 bytes) and the
+  // offsets of the members that follow it, i.e. the class ABI. marl is linked
+  // statically next to its consumers, so any build that mixes a patched header
+  // with objects compiled against the old one must be rebuilt from scratch.
+  static constexpr size_t CacheLineSize = 64;
 
-  std::atomic<unsigned int> nextEnqueueIndex = {0};
-  marl::array<Worker*, MaxWorkerThreads> workerThreads;
+  // A worker that is spinning for work publishes its id in one of these slots so
+  // that enqueue() can prefer it. Each slot gets its own cache line: the
+  // publishing worker stores to it, while every enqueue() that takes the hint
+  // invalidates it - with all eight slots on one line (as before) those two
+  // access patterns fight each other, and the losers also used to share the line
+  // with the cursors below.
+  struct alignas(CacheLineSize) SpinningWorkerSlot {
+    std::atomic<int> value = {-1};
+  };
+
+  // Hot, cross-thread scheduler state. Every one of these is written by
+  // enqueue() / onBeginSpinning() from arbitrary threads while other threads are
+  // reading them (workerThreads[] is read on every enqueue()), so each is placed
+  // on its own cache line. In the previous layout all four fields were packed
+  // into the same 64 byte line, so one task submission on one core invalidated
+  // the line for every other core - classic false sharing that made the
+  // submission path scale with the cache coherence protocol instead of with the
+  // cores.
+  alignas(CacheLineSize) marl::array<SpinningWorkerSlot, 8> spinningWorkers;
+  alignas(CacheLineSize) std::atomic<unsigned int> nextSpinningWorkerIdx = {
+      0x8000000};
+
+  alignas(CacheLineSize) std::atomic<unsigned int> nextEnqueueIndex = {0};
+  alignas(CacheLineSize) marl::array<Worker*, MaxWorkerThreads> workerThreads;
 
   struct SingleThreadedWorkers {
     inline SingleThreadedWorkers(Allocator*);

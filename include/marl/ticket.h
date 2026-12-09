@@ -73,6 +73,14 @@ class Ticket {
     // take() retrieves count tickets from the queue, calling f() with each
     // retrieved ticket.
     // F must be a function of the signature: void(Ticket&&)
+    //
+    // Ordering: the only guarantee is the global FIFO order in which tickets are
+    // appended to the queue. Each ticket is appended *before* f() is invoked for
+    // it (so the Ticket may be completed, waited on, or handed to another thread
+    // from inside f()), and a ticket is only called once every ticket appended
+    // before it has been finished. Concurrent take() calls, and the individual
+    // tickets of one take(count, f) call, may interleave arbitrarily: the count
+    // tickets of a single call are NOT guaranteed to be contiguous in the queue.
     template <typename F>
     MARL_NO_EXPORT inline void take(size_t count, const F& f);
 
@@ -183,6 +191,8 @@ void Ticket::Queue::take(size_t n, const F& f) {
   }
   // Keep the queue's shared state alive across the callbacks: f() runs with no
   // lock held, so it may drop the last reference to this queue.
+  // See the declaration for the ordering guarantee (per-ticket FIFO only; the
+  // tickets of concurrent take() calls interleave).
   auto shared = this->shared;
   pool.borrow(n, [&](Loan<Record>&& record) {
     Loan<Record> rec = std::move(record);

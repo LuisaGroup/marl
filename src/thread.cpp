@@ -346,8 +346,66 @@ class Thread::Impl {
     return 0;
   }
 
+  // release() waits for the thread to finish, closes its handle, frees this Impl
+  // and nulls `impl`. It is shared by join(), ~Thread() and operator=() so that no
+  // path can free the Impl (and the Func it is executing) while the thread is still
+  // running, and no path can leak the thread HANDLE.
+  //
+  // A thread cannot wait for itself: if this Impl's thread is the calling thread
+  // (e.g. a thread destroys or replaces its own marl::Thread), the wait is skipped,
+  // the handle is closed and the Impl is deliberately leaked - freeing it would
+  // destroy the Func that the calling thread is still executing. This mirrors the
+  // POSIX side, where std::thread cannot join itself either.
+  //
+  // A matching thread id alone does not prove a self-join: Windows recycles thread
+  // ids once a thread has terminated, so the calling thread can legitimately have the
+  // id of the *already exited* thread owned by this Impl. Probing the handle with a
+  // zero timeout tells the two cases apart - WAIT_OBJECT_0 means the owned thread has
+  // finished, so it cannot be the calling thread and waiting, closing and deleting it
+  // is safe; WAIT_TIMEOUT means the owned thread is still running, and since a live
+  // thread id is unique within the process it must be the calling thread.
+  // (WAIT_FAILED also keeps the leaking path: without a usable handle a self-join
+  // cannot be ruled out, and leaking is the safe direction.)
+  static bool isCallingThread(const Impl* self) {
+    if (self->id == 0 || self->id != GetCurrentThreadId()) {
+      return false;
+    }
+    if (self->handle == nullptr) {
+      return true;  // no handle to probe - keep the conservative behavior.
+    }
+    return WaitForSingleObject(self->handle, 0) != WAIT_OBJECT_0;
+  }
+
+  static void release(Impl*& impl) {
+    if (impl == nullptr) {
+      return;
+    }
+    Impl* const self = impl;
+    impl = nullptr;  // the Thread owns nothing from here on, whatever happens below.
+    // An id match on a completed thread is id reuse, not a self-join, so this has to
+    // be decided before the handle is closed below.
+    const bool isSelf = isCallingThread(self);
+    if (self->handle != nullptr) {
+      if (!isSelf) {
+        WaitForSingleObject(self->handle, INFINITE);
+      }
+      CloseHandle(self->handle);
+      self->handle = nullptr;
+    }
+    if (isSelf) {
+      // marl::warn() rather than MARL_WARN(): this is a real (if deliberate) leak
+      // and it must be reported in release builds too.
+      marl::warn(
+          "WARNING: marl::Thread: joining the calling thread itself is impossible "
+          "- detaching it and leaking its state\n");
+      return;
+    }
+    delete self;
+  }
+
   Func func;
-  HANDLE handle;
+  HANDLE handle = nullptr;
+  DWORD id = 0;  // thread id of `handle`, used to detect self-joins.
 };
 
 Thread::Thread(Affinity&& affinity, Func&& func) {
@@ -379,35 +437,23 @@ Thread::Thread(Affinity&& affinity, Func&& func) {
   }
 
   impl = new Impl(std::move(func));
-  impl->handle = CreateRemoteThreadEx(GetCurrentProcess(), nullptr, 0,
-                                      &Impl::run, impl, 0, attributes, nullptr);
+  impl->handle = CreateRemoteThreadEx(GetCurrentProcess(), nullptr, 0, &Impl::run,
+                                      impl, 0, attributes, &impl->id);
   if (impl->handle == nullptr) {
     // CreateRemoteThreadEx() failed: nothing will ever run impl->func, so release
     // it and leave the Thread in the default (unjoinable) state.
     auto err = GetLastError();
     delete impl;
     impl = nullptr;
+    // Report the failure in *every* build: MARL_FATAL() expands to nothing when
+    // MARL_DEBUG_ENABLED is 0, and a Thread that silently never runs its function is
+    // much harder to diagnose than one log line.
+#if MARL_DEBUG_ENABLED
     MARL_FATAL("CreateRemoteThreadEx() failed with error: %d", (int)err);
-    (void)err;  // MARL_FATAL() is a no-op when MARL_DEBUG_ENABLED is 0.
-  }
-}
-
-Thread::~Thread() {
-  if (impl) {
-    if (impl->handle != nullptr) {
-      CloseHandle(impl->handle);
-    }
-    delete impl;
-  }
-}
-
-void Thread::join() {
-  MARL_ASSERT(impl != nullptr, "join() called on unjoinable thread");
-  if (impl == nullptr) {
-    return;
-  }
-  if (impl->handle != nullptr) {
-    WaitForSingleObject(impl->handle, INFINITE);
+#else
+    marl::warn("WARNING: marl::Thread: CreateRemoteThreadEx() failed with error: %d\n",
+               (int)err);
+#endif
   }
 }
 
@@ -475,6 +521,39 @@ class Thread::Impl {
   Func func;
   std::thread thread;
 
+  // release() joins the thread, frees this Impl and nulls `impl`. It is shared by
+  // join(), ~Thread() and operator=() so that no path can delete a std::thread that
+  // is still joinable (which calls std::terminate) or free the Impl while the thread
+  // is still running.
+  //
+  // A thread cannot join itself (std::thread would throw
+  // resource_deadlock_would_occur): if this Impl's thread is the calling thread, it
+  // is detached and the Impl is deliberately leaked instead - freeing it would
+  // destroy the Func that the calling thread is still executing. This mirrors the
+  // Windows side, which skips the wait for a self-join. Unlike Windows thread ids, a
+  // std::thread::id is not recycled while the std::thread that owns it is still
+  // joinable here, so an id match cannot be an id-reuse false positive.
+  static void release(Impl*& impl) {
+    if (impl == nullptr) {
+      return;
+    }
+    Impl* const self = impl;
+    impl = nullptr;  // the Thread owns nothing from here on, whatever happens below.
+    if (self->thread.get_id() == std::this_thread::get_id()) {
+      self->thread.detach();
+      // marl::warn() rather than MARL_WARN(): this is a real (if deliberate) leak
+      // and it must be reported in release builds too.
+      marl::warn(
+          "WARNING: marl::Thread: joining the calling thread itself is impossible "
+          "- detaching it and leaking its state\n");
+      return;
+    }
+    if (self->thread.joinable()) {
+      self->thread.join();
+    }
+    delete self;
+  }
+
   void setAffinity() {
     auto count = affinity.count();
     if (count == 0) {
@@ -507,21 +586,6 @@ class Thread::Impl {
 Thread::Thread(Affinity&& affinity, Func&& func)
     : impl(new Thread::Impl(std::move(affinity), std::move(func))) {}
 
-Thread::~Thread() {
-  MARL_ASSERT(!impl, "Thread::join() was not called before destruction");
-}
-
-void Thread::join() {
-  if (impl == nullptr) {
-    return;
-  }
-  if (impl->thread.joinable()) {
-    impl->thread.join();
-  }
-  delete impl;
-  impl = nullptr;
-}
-
 void Thread::setName(const char* fmt, ...) {
   char name[1024];
   va_list vararg;
@@ -546,6 +610,22 @@ unsigned int Thread::numLogicalCPUs() {
 
 #endif  // OS
 
+Thread::~Thread() {
+  if (impl != nullptr) {
+    // Destroying a Thread that still owns a thread joins it here: freeing the Impl
+    // under a running thread would destroy the Func it is executing. This can block
+    // until the thread completes. (POSIX semantics: a joinable thread must be joined
+    // before it is destroyed; Windows has no such rule, so both platforms now join.)
+    MARL_WARN("Thread destroyed without join() - joining it now");
+  }
+  Impl::release(impl);
+}
+
+void Thread::join() {
+  MARL_ASSERT(impl != nullptr, "join() called on unjoinable thread");
+  Impl::release(impl);
+}
+
 Thread::Thread(Thread&& rhs) : impl(rhs.impl) {
   rhs.impl = nullptr;
 }
@@ -555,27 +635,10 @@ Thread& Thread::operator=(Thread&& rhs) {
     // Self move-assignment must leave the object untouched.
     return *this;
   }
-  if (impl) {
-    // Release the thread currently owned by this object before taking over the
-    // one from rhs. It has to be joined, not just deleted: destroying a joinable
-    // std::thread calls std::terminate(), and the Windows Impl owns a thread
-    // HANDLE that has to be closed - and whose thread still runs code out of the
-    // Impl that would otherwise be freed underneath it.
-#if defined(_WIN32)
-    if (impl->handle != nullptr) {
-      WaitForSingleObject(impl->handle, INFINITE);
-      CloseHandle(impl->handle);
-      impl->handle = nullptr;
-    }
-    delete impl;
-#else
-    if (impl->thread.joinable()) {
-      impl->thread.join();
-    }
-    delete impl;
-#endif
-    impl = nullptr;
-  }
+  // Replacing the currently owned thread joins it first (see Impl::release()), so
+  // this assignment may block until that thread completes - the same contract as
+  // ~Thread().
+  Impl::release(impl);
   impl = rhs.impl;
   rhs.impl = nullptr;
   return *this;
