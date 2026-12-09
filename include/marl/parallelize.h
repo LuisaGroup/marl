@@ -15,21 +15,40 @@
 #ifndef marl_parallelize_h
 #define marl_parallelize_h
 
+#include "memory.h"
 #include "scheduler.h"
 #include "waitgroup.h"
 
-namespace marl {
+#include <type_traits>
+#include <utility>
 
+namespace marl {
 namespace detail {
 
 MARL_NO_EXPORT inline void parallelizeChain(WaitGroup&) {}
 
 template <typename F, typename... L>
 MARL_NO_EXPORT inline void parallelizeChain(WaitGroup& wg, F&& f, L&&... l) {
-  schedule([=] {
-    f();
-    wg.done();
-  });
+  using Function = std::decay_t<F>;
+  if constexpr (std::is_copy_constructible_v<Function>) {
+    // Move (rather than copy) the callable into the scheduled task, and capture
+    // the task mutably so that callables with a non-const operator() - such as
+    // mutable lambdas - can be called.
+    schedule([f = std::forward<F>(f), wg]() mutable {
+      f();
+      wg.done();
+    });
+  } else {
+    // marl::Task type-erases the callable in a marl::function, which requires a
+    // copy-constructible target. A move-only callable is therefore moved onto
+    // the heap and the (copyable) reference counted pointer is captured
+    // instead.
+    auto shared = Allocator::Default->make_shared<Function>(std::forward<F>(f));
+    schedule([shared, wg] {
+      (*shared)();
+      wg.done();
+    });
+  }
   parallelizeChain(wg, std::forward<L>(l)...);
 }
 
@@ -50,7 +69,11 @@ MARL_NO_EXPORT inline void parallelizeChain(WaitGroup& wg, F&& f, L&&... l) {
 // you'll be more likely to avoid the cost of a fiber switch.
 template <typename F0, typename... FN>
 MARL_NO_EXPORT inline void parallelize(F0&& f0, FN&&... fn) {
-  WaitGroup wg(sizeof...(FN));
+  // Note: the explicit cast disambiguates WaitGroup(unsigned int) from
+  // WaitGroup(std::nullptr_t) for the zero-scheduled-function case
+  // (parallelize(f0)), which would otherwise be an ambiguous call for a
+  // literal 0 / size_t 0.
+  WaitGroup wg(static_cast<unsigned int>(sizeof...(FN)));
   // Schedule all the functions in fn.
   detail::parallelizeChain(wg, std::forward<FN>(fn)...);
   // While we wait for fn to complete, run the first function on this thread.

@@ -21,7 +21,11 @@
 #ifndef marl_trace_h
 #define marl_trace_h
 
+// MARL_TRACE_ENABLED may be defined to 1 by the build system (or before this
+// header is included) to compile in the Trace API. It defaults to disabled.
+#ifndef MARL_TRACE_ENABLED
 #define MARL_TRACE_ENABLED 0
+#endif
 
 #if MARL_TRACE_ENABLED
 
@@ -30,10 +34,14 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdarg>
+#include <cstdio>
 #include <cstring>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <ostream>
 #include <queue>
+#include <string>
 #include <thread>
 
 namespace marl {
@@ -150,13 +158,29 @@ class Trace {
     void write(std::ostream& out) const override;
   };
 
+  // shutdownAtExit() tears down the process-wide Trace instance. It is
+  // registered with std::atexit() by the constructor, because the instance is
+  // deliberately not a function-local static (see Trace::get() in trace.cpp).
+  static void shutdownAtExit();
+
+  // instance is the process-wide Trace, or nullptr once SHUTDOWN has been
+  // requested. Owned by Trace::get().
+  static Trace* instance;
+  static std::atomic<bool> shutdownRequested;
+
   uint64_t timestamp();  // in microseconds
 
   void put(Event*);
-  eastl::unique_ptr<Event> take();
+  // Note: the event queue uses std::unique_ptr directly (not marl::unique_ptr /
+  // eastl::unique_ptr): this header already depends on the standard library
+  // (<queue>, <mutex>, <condition_variable>, <thread>), the pointer never
+  // crosses the library boundary, and storing an eastl::unique_ptr inside a
+  // std::queue corrupts the heap in the EASTL configuration (reproduced
+  // deterministically with both the vendored and a pristine EASTL).
+  std::unique_ptr<Event> take();
 
   struct EventQueue {
-    std::queue<eastl::unique_ptr<Event> > data;  // guarded by mutes
+    std::queue<std::unique_ptr<Event> > data;  // guarded by mutes
     std::condition_variable condition;
     std::mutex mutex;
   };

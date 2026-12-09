@@ -20,6 +20,7 @@
 #include "export.h"
 #include "memory.h"
 
+#include <algorithm>  // std::reverse
 #include <chrono>
 
 namespace marl {
@@ -129,9 +130,41 @@ class Event {
     MARL_NO_EXPORT inline bool wait_until(
         const std::chrono::time_point<Clock, Duration>& timeout);
 
+    // Deps is the stack of dependents that signal() still has to signal.
+    using Deps = containers::vector<marl::shared_ptr<Shared>, 4>;
+
+    // signalSelfLocked() marks this event as signalled and wakes its waiters.
+    // Returns true if the event transitioned from the unsignalled to the
+    // signalled state; false if it was already signalled.
+    // mutex must be held.
+    MARL_NO_EXPORT inline bool signalSelfLocked();
+
+    // addDependentLocked() registers a dependent event (see Event::any()).
+    // mutex must be held.
+    MARL_NO_EXPORT inline void addDependentLocked(
+        const marl::shared_ptr<Shared>& dependent);
+
+    // pruneDepsLocked() removes the dependents that have been destroyed since
+    // the last scan. mutex must be held.
+    MARL_NO_EXPORT inline void pruneDepsLocked();
+
+    // snapshotDepsLocked() prunes the destroyed dependents and pushes the live
+    // ones onto out. mutex must be held.
+    MARL_NO_EXPORT inline void snapshotDepsLocked(Deps& out);
+
     marl::mutex mutex;
     ConditionVariable cv;
-    containers::vector<marl::shared_ptr<Shared>, 1> deps;
+    // deps holds the dependents of this event (see Event::any()).
+    // Weak references are used on purpose: an event must not keep the events
+    // that depend on it alive. An any() event is typically short lived, while
+    // the events it depends on may live for the lifetime of the process, so
+    // strong references would leak every any() event ever created.
+    containers::vector<marl::weak_ptr<Shared>, 1> deps;
+    // liveDeps is the number of entries in deps that were alive when the list
+    // was last scanned. It is used to amortize the pruning of dependents: deps
+    // is only rescanned once it has grown to at least twice this size, which
+    // keeps the total pruning cost linear in the number of registrations.
+    size_t liveDeps = 0;
     const Mode mode;
     bool signalled;
   };
@@ -159,10 +192,9 @@ class WeakEvent
 Event::Shared::Shared(Allocator* allocator, Mode mode, bool initialState)
     : cv(allocator), mode(mode), signalled(initialState) {}
 
-void Event::Shared::signal() {
-  marl::lock lock(mutex);
+bool Event::Shared::signalSelfLocked() {
   if (signalled) {
-    return;
+    return false;
   }
   signalled = true;
   if (mode == Mode::Auto) {
@@ -170,8 +202,92 @@ void Event::Shared::signal() {
   } else {
     cv.notify_all();
   }
-  for (auto &dep : deps) {
-    dep->signal();
+  return true;
+}
+
+void Event::Shared::pruneDepsLocked() {
+  size_t live = 0;
+  for (size_t i = 0; i < deps.size(); i++) {
+    if (deps[i].expired()) {
+      continue;
+    }
+    if (live != i) {
+      deps[live] = std::move(deps[i]);
+    }
+    live++;
+  }
+  while (deps.size() > live) {
+    deps.pop_back();
+  }
+  liveDeps = live;
+}
+
+void Event::Shared::addDependentLocked(
+    const marl::shared_ptr<Shared>& dependent) {
+  // Prune once the list has at least doubled since the last scan. Pruning on
+  // every registration would make registering n dependents cost O(n^2), while
+  // never pruning would make repeated any() calls on long lived events grow the
+  // list (and the memory it holds) without bound.
+  if (deps.size() >= 8 && deps.size() >= liveDeps * 2) {
+    pruneDepsLocked();
+  }
+  deps.emplace_back(marl::weak_ptr<Shared>(dependent));
+}
+
+void Event::Shared::snapshotDepsLocked(Deps& out) {
+  // Take a strong reference on every live dependent, pruning the entries of the
+  // dependents that have already been destroyed.
+  const size_t base = out.size();
+  size_t live = 0;
+  for (size_t i = 0; i < deps.size(); i++) {
+    auto dependent = deps[i].lock();
+    if (dependent == nullptr) {
+      continue;
+    }
+    if (live != i) {
+      deps[live] = std::move(deps[i]);
+    }
+    live++;
+    out.emplace_back(std::move(dependent));
+  }
+  while (deps.size() > live) {
+    deps.pop_back();
+  }
+  liveDeps = live;
+  // Reverse the snapshot so that popping the stack signals the dependents in
+  // registration order, which is the order the former recursive implementation
+  // used.
+  std::reverse(out.begin() + base, out.end());
+}
+
+void Event::Shared::signal() {
+  // The dependents are signalled iteratively, and outside of this event's mutex:
+  // - An any() chain can be arbitrarily long, and recursing through it would
+  //   consume the (usually small) fiber stack.
+  // - Holding this event's mutex while acquiring the mutex of a dependent nests
+  //   one lock inside the other, so two dependency graphs that are signalled
+  //   concurrently in opposite orders can deadlock.
+  Deps pending;
+  {
+    marl::lock lock(mutex);
+    if (!signalSelfLocked()) {
+      return;
+    }
+    if (deps.size() > 0) {
+      // Fast path for events that nothing depends on (latches, wait groups,
+      // plain events, ...): skip the snapshot entirely.
+      snapshotDepsLocked(pending);
+    }
+  }
+  while (pending.size() > 0) {
+    auto dependent = containers::take(pending);
+    marl::lock lock(dependent->mutex);
+    if (!dependent->signalSelfLocked()) {
+      continue;
+    }
+    if (dependent->deps.size() > 0) {
+      dependent->snapshotDepsLocked(pending);
+    }
   }
 }
 
@@ -257,13 +373,21 @@ bool Event::isSignalled() const {
 template <typename Iterator>
 Event Event::any(Mode mode, const Iterator& begin, const Iterator& end) {
   Event any(mode, false);
+  bool signalled = false;
   for (auto it = begin; it != end; it++) {
-    auto s = it->shared;
-    marl::lock lock(s->mutex);
-    if (s->signalled) {
-      any.signal();
+    auto source = it->shared;
+    {
+      marl::lock lock(source->mutex);
+      signalled = signalled || source->signalled;
+      // Only a weak reference is kept to the dependent event (see Shared::deps).
+      source->addDependentLocked(any.shared);
     }
-    s->deps.push_back(any.shared);
+  }
+  if (signalled) {
+    // Signal outside of the mutex of the source events: signal() acquires the
+    // mutex of the dependents, and nesting those inside the mutex of a source is
+    // what allows concurrently signalled dependency graphs to deadlock.
+    any.signal();
   }
   return any;
 }

@@ -17,10 +17,15 @@
 //
 // Note: Unlike makecontext, swapcontext or the Windows fiber APIs, these
 // assembly implementations *do not* save or restore signal masks,
-// floating-point control or status registers, FS and GS segment registers,
-// thread-local storage state nor any SIMD registers. This should not be a
-// problem as the marl scheduler requires fibers to be executed on the same
-// thread throughout their lifetime.
+// FS and GS segment registers, thread-local storage state nor any SIMD
+// registers. This should not be a problem as the marl scheduler requires
+// fibers to be executed on the same thread throughout their lifetime.
+//
+// Floating point control state (MXCSR and the x87 control word) *is* saved and
+// restored per fiber on x86-64 (see osfiber_asm_x64.S), because the rounding
+// mode / FTZ / DAZ / exception masks are process-visible state that two fibers
+// interleaved on the same thread would otherwise share. The other
+// architectures still do not isolate it.
 
 #if defined(__x86_64__)
 #include "marl/osfiber_asm_x64.h"
@@ -96,6 +101,15 @@ class OSFiber {
   MARL_NO_EXPORT
   static inline void run(OSFiber* self);
 
+  // trampoline() has exactly the void(*)(void*) signature that the C entry
+  // point marl_fiber_set_target() takes, so the fiber entry point can be passed
+  // without a function pointer cast. Casting the void(OSFiber*) function
+  // pointer to void(*)(void*) and calling through it is undefined behaviour
+  // (the called function type does not match the pointed-to function type) and
+  // is diagnosed by -fsanitize=function and by CFI enabled builds.
+  MARL_NO_EXPORT
+  static inline void trampoline(void* self);
+
   Allocator* allocator;
   marl_fiber_context context;
   marl::function<void()> target;
@@ -133,14 +147,18 @@ Allocator::unique_ptr<OSFiber> OSFiber::createFiber(
   out->context = {};
   out->target = func;
   out->stack = allocator->allocate(request);
-  marl_fiber_set_target(
-      &out->context, out->stack.ptr, static_cast<uint32_t>(stackSize),
-      reinterpret_cast<void (*)(void*)>(&OSFiber::run), out.get());
+  marl_fiber_set_target(&out->context, out->stack.ptr,
+                        static_cast<uint32_t>(stackSize), &OSFiber::trampoline,
+                        out.get());
   return out;
 }
 
 void OSFiber::run(OSFiber* self) {
   self->target();
+}
+
+void OSFiber::trampoline(void* self) {
+  run(static_cast<OSFiber*>(self));
 }
 
 void OSFiber::switchTo(OSFiber* fiber) {

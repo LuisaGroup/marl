@@ -53,9 +53,10 @@ class Future {
   void clear() const;
 
   // wait() blocks until the event is signaled.
-  // If the event was constructed with the Auto Mode, then only one
-  // call to wait() will unblock before returning, upon which the signalled
-  // state will be automatically cleared.
+  // The returned reference points to the object that was published by the
+  // signal() call that satisfied this wait(). It stays valid until the last
+  // Future sharing the same state is destroyed, even if the state is cleared or
+  // signalled again in the meantime.
   [[nodiscard]] T& wait() const;
 
   // test() returns true if the event is signaled, otherwise false.
@@ -76,21 +77,37 @@ class Future {
     template <typename... Args>
     void signal(Args&&... args);
     T& wait();
+    void clear();
+
+    // Result is a published result of this future. The objects live in `retired`
+    // for as long as the Future state lives, which is what allows wait() to hand
+    // out a raw reference: replacing the current result cannot destroy an object
+    // that an earlier wait() may still be referencing.
+    using Result = Allocator::unique_ptr<T>;
 
     marl::mutex mutex;
     ConditionVariable cv;
-    marl::optional<T> result;
+    Allocator* const allocator;
+    // retired holds every result that has been published by this future, in the
+    // order they were published. Results are never released before the Future
+    // state is destroyed: a T& returned by an earlier wait() stays valid.
+    containers::vector<Result, 1> retired;
+    // result points to the current result (owned by `retired`), or nullptr if
+    // the future has not been signalled or has been cleared.
+    T* result = nullptr;
   };
 
-  const marl::shared_ptr<Shared> shared;
+  // Note: not const so that Future remains copy / move assignable.
+  marl::shared_ptr<Shared> shared;
 };
 template <typename T>
-inline Future<T>::Shared::Shared(Allocator* allocator) : cv(allocator) {}
+inline Future<T>::Shared::Shared(Allocator* allocator)
+    : cv(allocator), allocator(allocator), retired(allocator) {}
 
 template <typename T>
 inline T& Future<T>::Shared::wait() {
   marl::lock lock(mutex);
-  cv.wait(lock, [&] { return static_cast<bool>(result); });
+  cv.wait(lock, [&] { return result != nullptr; });
   return *result;
 }
 
@@ -108,16 +125,27 @@ inline void Future<T>::signal(Args&&... args) const {
 template <typename T>
 template <typename... Args>
 inline void Future<T>::Shared::signal(Args&&... args) {
+  // Construct the new result before taking the lock: this runs user code (a
+  // constructor of T) which must not be able to re-enter this state.
+  auto next = allocator->make_unique<T>(std::forward<Args>(args)...);
   marl::lock lock(mutex);
-  result.reset();
-  result.emplace(std::forward<Args>(args)...);
+  retired.emplace_back(std::move(next));
+  result = retired.back().get();
   cv.notify_all();
 }
 
 template <typename T>
+inline void Future<T>::Shared::clear() {
+  marl::lock lock(mutex);
+  // The result object is deliberately not destroyed here: it is retained by
+  // `retired` until this state is destroyed, so that a reference returned by an
+  // earlier wait() cannot dangle.
+  result = nullptr;
+}
+
+template <typename T>
 inline void Future<T>::clear() const {
-  marl::lock lock(shared->mutex);
-  shared->result.reset();
+  shared->clear();
 }
 
 template <typename T>
@@ -128,16 +156,13 @@ inline T& Future<T>::wait() const {
 template <typename T>
 inline bool Future<T>::test() const {
   marl::lock lock(shared->mutex);
-  if (!shared->result) {
-    return false;
-  }
-  return true;
+  return shared->result != nullptr;
 }
 
 template <typename T>
 inline bool Future<T>::isSignalled() const {
   marl::lock lock(shared->mutex);
-  return shared->result.has_value();
+  return shared->result != nullptr;
 }
 
 }  // namespace marl

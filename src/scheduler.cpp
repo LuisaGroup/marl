@@ -291,7 +291,9 @@ Scheduler::Fiber::Fiber(Allocator::unique_ptr<OSFiber>&& impl, uint32_t id)
     : id(id), impl(std::move(impl)), worker(Worker::getCurrent()) {
   MARL_ASSERT(worker != nullptr, "No Scheduler::Worker bound");
 #ifdef SKR_PROFILE_ENABLE
-  name = skr::format(u8"fiber", (uint64_t)this->impl.get());
+  // Note: the fiber `id` (not the OSFiber address) is used so that the profile
+  // name is stable across a worker's fiber recycling and unique per thread.
+  name = skr::format(u8"fiber {}", (uint64_t)id);
 #endif
 }
 
@@ -317,13 +319,16 @@ void Scheduler::Fiber::switchTo(Fiber* to) {
               "currently executing fiber");
   if (to != this) {
 #ifdef SKR_PROFILE_ENABLE
-    //Leave current fiber
-    if( id ) SkrFiberLeave;
+    // Leave the current fiber (this). Note that after impl->switchTo() returns,
+    // execution continues in the fiber that was switched *to*, so the code below
+    // the switch must use this->id / this->name: `to` belongs to the suspended
+    // frame and describes the fiber that was resumed earlier on this stack.
+    if (id) SkrFiberLeave;
 #endif
     impl->switchTo(to->impl.get());
 #ifdef SKR_PROFILE_ENABLE
-    //We are back
-    if( to->id ) SkrFiberEnter(name.c_str());
+    // We are back: re-enter the fiber that resumes here (this), not `to`.
+    if (id) SkrFiberEnter(name.c_str());
 #endif
   }
 }
@@ -516,7 +521,7 @@ bool Scheduler::Worker::wait(const TimePoint* timeout) {
     marl::lock lock(work.mutex);
     suspend(timeout);
   }
-  return timeout == nullptr || std::chrono::system_clock::now() < *timeout;
+  return timeout == nullptr || TimePoint::clock::now() < *timeout;
 }
 
 bool Scheduler::Worker::wait(lock& waitLock,
@@ -546,7 +551,7 @@ bool Scheduler::Worker::wait(lock& waitLock,
     // Check timeout. Note that pred() is re-checked (just like
     // std::condition_variable::wait_until()): the predicate may have become true
     // after the deadline but before this fiber was resumed.
-    if (timeout != nullptr && std::chrono::system_clock::now() >= *timeout) {
+    if (timeout != nullptr && TimePoint::clock::now() >= *timeout) {
       return pred();
     }
 
@@ -555,8 +560,7 @@ bool Scheduler::Worker::wait(lock& waitLock,
   return true;
 }
 
-void Scheduler::Worker::suspend(
-    const std::chrono::system_clock::time_point* timeout) {
+void Scheduler::Worker::suspend(const TimePoint* timeout) {
   // Current fiber is yielding as it is blocked.
   if (timeout != nullptr) {
     changeFiberState(currentFiber, Fiber::State::Running,
@@ -567,10 +571,22 @@ void Scheduler::Worker::suspend(
                      Fiber::State::Yielded);
   }
 
-  // First wait until there's something else this worker can do.
-  waitForWork();
-
+  // Count this fiber as blocked *before* looking for work: from this point on
+  // the fiber is suspended, so a shutdown must not consider the worker as having
+  // nothing left to do (waitForWork() would otherwise wake up on
+  // `shutdown && numBlockedFibers == 0` without any work and switch to - or
+  // create - another fiber, just to have that fiber block again).
   work.numBlockedFibers++;
+
+  // First wait until there's something else this worker can do.
+  if (waitForWork()) {
+    // Our own timeout expired while we were looking for work, so there is
+    // nothing to switch to: resume this fiber instead of doing a pointless
+    // switch to (and from) itself. enqueueFiberTimeouts() already moved this
+    // fiber back to the Running state.
+    work.numBlockedFibers--;
+    return;
+  }
 
   if (!work.fibers.empty()) {
     // There's another fiber that has become unblocked, resume that.
@@ -681,9 +697,11 @@ bool Scheduler::Worker::steal(Task& out) {
 }
 
 void Scheduler::Worker::run() {
-  //Enter worker fiber
 #ifdef SKR_PROFILE_ENABLE
-  if( Fiber::current()->id ) SkrFiberEnter(Fiber::current()->name.c_str());
+  // Enter worker fiber.
+  if (auto fiber = Fiber::current(); fiber != nullptr && fiber->id) {
+    SkrFiberEnter(fiber->name.c_str());
+  }
 #endif
   if (mode == Mode::MultiThreaded) {
     MARL_NAME_THREAD("Thread<%.2d> Fiber<%.2d>", int(id), Fiber::current()->id);
@@ -707,11 +725,11 @@ void Scheduler::Worker::runUntilShutdown() {
   }
 }
 
-void Scheduler::Worker::waitForWork() {
+bool Scheduler::Worker::waitForWork() {
   MARL_ASSERT(work.num == work.fibers.size() + work.tasks.size(),
               "work.num out of sync");
   if (work.num > 0) {
-    return;
+    return false;
   }
 
   if (mode == Mode::MultiThreaded) {
@@ -725,18 +743,31 @@ void Scheduler::Worker::waitForWork() {
     return work.num > 0 || (shutdown && work.numBlockedFibers == 0U);
   });
   if (work.waiting) {
-    enqueueFiberTimeouts();
+    return enqueueFiberTimeouts();
   }
+  return false;
 }
 
-void Scheduler::Worker::enqueueFiberTimeouts() {
-  auto now = std::chrono::system_clock::now();
+bool Scheduler::Worker::enqueueFiberTimeouts() {
+  bool selfRunnable = false;
+  auto now = TimePoint::clock::now();
   while (auto fiber = work.waiting.take(now)) {
+    if (fiber == currentFiber) {
+      // The timeout of the fiber that is suspending (see suspend()) has already
+      // expired, so this fiber is immediately runnable again. Do not queue it:
+      // suspend() resumes it directly, which avoids a pointless context switch
+      // to itself (and a detour through an idle fiber).
+      DBG_LOG("%d: TIMEOUT(%d) self", (int)id, (int)fiber->id);
+      selfRunnable = true;
+      changeFiberState(fiber, Fiber::State::Waiting, Fiber::State::Running);
+      continue;
+    }
     changeFiberState(fiber, Fiber::State::Waiting, Fiber::State::Queued);
     DBG_LOG("%d: TIMEOUT(%d)", (int)id, (int)fiber->id);
     work.fibers.push_back(fiber);
     work.num++;
   }
+  return selfRunnable;
 }
 
 void Scheduler::Worker::changeFiberState(Fiber* fiber,
@@ -760,8 +791,8 @@ void Scheduler::Worker::spinForWork() {
   Task stolen;
 
   constexpr auto duration = std::chrono::milliseconds(1);
-  auto start = std::chrono::high_resolution_clock::now();
-  while (std::chrono::high_resolution_clock::now() - start < duration) {
+  auto start = TimePoint::clock::now();
+  while (TimePoint::clock::now() - start < duration) {
     for (int i = 0; i < 256; i++)  // Empirically picked magic number!
     {
       // Yield the pipeline to a sibling SMT thread while spinning instead of
@@ -829,7 +860,12 @@ void Scheduler::Worker::runUntilIdle() {
 }
 
 Scheduler::Fiber* Scheduler::Worker::createWorkerFiber() {
-  auto fiberId = static_cast<uint32_t>(workerFibers.size() + 1);
+  // Fiber::id is documented to be a thread-unique identifier: the worker's main
+  // fiber (id 0 for a single threaded worker, 1 for a multi threaded one) is not
+  // part of workerFibers, so the worker fibers are numbered above it. Numbering
+  // them from 1 collided with the main fiber of a multi threaded worker.
+  auto fiberId =
+      static_cast<uint32_t>(workerFibers.size() + mainFiber->id + 1);
   DBG_LOG("%d: CREATE(%d)", (int)id, (int)fiberId);
   auto fiber = Fiber::create(scheduler->cfg.allocator, fiberId,
                              scheduler->cfg.fiberStackSize,
@@ -843,6 +879,13 @@ void Scheduler::Worker::switchToFiber(Fiber* to) {
   DBG_LOG("%d: SWITCH(%d -> %d)", (int)id, (int)currentFiber->id, (int)to->id);
   MARL_ASSERT(to == mainFiber.get() || !containsIdleFiber(to),
               "switching to idle fiber");
+  if (to == currentFiber) {
+    // Switching to the running fiber is a no-op: this happens when a fiber that
+    // is looking for work (see suspend()) is notified, or when the main fiber of
+    // a worker returns from run(). Fiber::switchTo() already guards against it,
+    // but skipping the call also skips the currentFiber bookkeeping.
+    return;
+  }
   auto from = currentFiber;
   currentFiber = to;
   from->switchTo(to);

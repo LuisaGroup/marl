@@ -12,6 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Note: this header has no per-file include guard upstream; add one so that a
+// translation unit that includes both marl/osfiber.h (which pulls in this
+// header) and this header directly does not get two conflicting definitions
+// of marl_fiber_context.
+#ifndef marl_osfiber_asm_x64_h
+#define marl_osfiber_asm_x64_h
+
 #define MARL_REG_RBX 0x00
 #define MARL_REG_RBP 0x08
 #define MARL_REG_R12 0x10
@@ -22,6 +29,11 @@
 #define MARL_REG_RSI 0x38
 #define MARL_REG_RSP 0x40
 #define MARL_REG_RIP 0x48
+// Floating point control state (MXCSR and the x87 control word). Saved and
+// restored by marl_fiber_swap() so that fibers on the same thread do not leak
+// their rounding mode / FTZ / DAZ / exception mask state into each other.
+#define MARL_REG_MXCSR 0x50
+#define MARL_REG_X87CW 0x54
 
 #if defined(__APPLE__)
 #define MARL_ASM_SYMBOL(x) _##x
@@ -49,6 +61,11 @@ struct marl_fiber_context {
   // stack and instruction registers
   uintptr_t RSP;
   uintptr_t RIP;
+
+  // floating point control state
+  uint32_t MXCSR;
+  uint16_t X87CW;
+  uint16_t padding_;
 };
 
 #ifdef __cplusplus
@@ -73,6 +90,12 @@ static_assert(offsetof(marl_fiber_context, RSP) == MARL_REG_RSP,
               "Bad register offset");
 static_assert(offsetof(marl_fiber_context, RIP) == MARL_REG_RIP,
               "Bad register offset");
+static_assert(offsetof(marl_fiber_context, MXCSR) == MARL_REG_MXCSR,
+              "Bad register offset");
+static_assert(offsetof(marl_fiber_context, X87CW) == MARL_REG_X87CW,
+              "Bad register offset");
 #endif  // __cplusplus
 
 #endif  // MARL_BUILD_ASM
+
+#endif  // marl_osfiber_asm_x64_h

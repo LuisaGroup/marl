@@ -27,6 +27,7 @@
 #if MARL_TRACE_ENABLED
 
 #include <atomic>
+#include <cstdlib>  // std::atexit
 #include <fstream>
 
 namespace {
@@ -43,12 +44,26 @@ uint64_t threadFiberID(uint32_t threadID, uint32_t fiberID) {
 
 namespace marl {
 
+Trace* Trace::instance = nullptr;
+std::atomic<bool> Trace::shutdownRequested = {false};
+
 Trace* Trace::get() {
-  static Trace trace;
-  return &trace;
+  // The Trace is intentionally heap allocated and kept alive until
+  // shutdownAtExit() runs, instead of being a function-local static: the
+  // MARL_NAME_THREAD() / MARL_*_EVENT() macros are called by worker threads
+  // (Thread::setName()) and by the trace writer thread itself, so a caller that
+  // races with the destruction of a function-local static would re-enter an
+  // already-destroyed object. That is undefined behaviour and was observable as
+  // heap corruption / access violations at process exit.
+  static Trace* const trace = (instance = new Trace());
+  if (shutdownRequested.load()) {
+    return nullptr;
+  }
+  return trace;
 }
 
 Trace::Trace() {
+  std::atexit(&Trace::shutdownAtExit);
   nameThread("main");
   thread = std::thread([&] {
     Thread::setName("Trace worker");
@@ -83,6 +98,15 @@ Trace::Trace() {
 Trace::~Trace() {
   put(new Shutdown());
   thread.join();
+}
+
+void Trace::shutdownAtExit() {
+  // Runs from std::atexit(), i.e. after main() has returned and therefore after
+  // the Scheduler has joined its worker threads.
+  shutdownRequested.store(true);
+  auto trace = instance;
+  instance = nullptr;
+  delete trace;  // ~Trace(): writes the Shutdown event and joins the thread
 }
 
 void Trace::nameThread(const char* fmt, ...) {
@@ -167,14 +191,14 @@ void Trace::put(Event* event) {
   auto& queue = eventQueues[idx];
   std::unique_lock<std::mutex> lock(queue.mutex);
   auto notify = queue.data.size() == 0;
-  queue.data.push(eastl::unique_ptr<Event>(event));
+  queue.data.push(std::unique_ptr<Event>(event));
   lock.unlock();
   if (notify) {
     queue.condition.notify_one();
   }
 }
 
-eastl::unique_ptr<Trace::Event> Trace::take() {
+std::unique_ptr<Trace::Event> Trace::take() {
   auto idx = eventQueueReadIdx++ % eventQueues.size();
   auto& queue = eventQueues[idx];
   std::unique_lock<std::mutex> lock(queue.mutex);
@@ -188,7 +212,8 @@ eastl::unique_ptr<Trace::Event> Trace::take() {
 #define INDENT "  "
 
 Trace::Event::Event()
-    : threadID(std::hash<std::thread::id>()(std::this_thread::get_id())) {
+    : threadID(static_cast<uint32_t>(
+          std::hash<std::thread::id>()(std::this_thread::get_id()))) {
   if (auto fiber = Scheduler::Fiber::current()) {
     fiberID = fiber->id;
   }
@@ -200,11 +225,15 @@ void Trace::Event::write(std::ostream& out) const {
     out << INDENT << QUOTE("cat") << ": "
         << "\"";
     auto first = true;
-    for (auto category = *categories; category != nullptr; category++) {
+    // categories is a null-terminated array of C strings: iterate over the
+    // const char* elements and dereference the element to test for the
+    // terminator.
+    for (auto category = categories; *category != nullptr; ++category) {
       if (!first) {
         out << ",";
       }
-      out << category;
+      first = false;
+      out << *category;
     }
     out << "\"," << std::endl;
   }

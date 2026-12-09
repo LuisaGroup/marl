@@ -140,6 +140,12 @@ DAGBase<T>::Node::Node(Work&& work) : work(std::move(work)) {}
 template <typename T>
 void DAGBase<T>::initCounters(RunContext* ctx, Allocator* allocator) {
   auto numCounters = initialCounters.size();
+  // make_unique_n() already returns nullptr for n == 0, but be explicit: a DAG
+  // whose nodes all have a single dependency needs no counters at all.
+  if (numCounters == 0) {
+    ctx->counters.reset();
+    return;
+  }
   ctx->counters = allocator->make_unique_n<Counter>(numCounters);
   for (size_t i = 0; i < numCounters; i++) {
     ctx->counters.get()[i] = {initialCounters[i]};
@@ -162,37 +168,43 @@ bool DAGBase<T>::notify(RunContext* ctx, NodeIndex nodeIdx) {
 
 template <typename T>
 void DAGBase<T>::invoke(RunContext* ctx, NodeIndex nodeIdx, WaitGroup* wg) {
-  Node* node = &nodes[nodeIdx];
+  // The last node to invoke is tail-called. Iterate instead of recursing so
+  // that a deep (linear) DAG cannot exhaust the fiber stack, which is small
+  // (see Scheduler::Config::workerThread.stackSize).
+  for (;;) {
+    Node* node = &nodes[nodeIdx];
 
-  // Run this node's work.
-  if (node->work) {
-    ctx->invoke(node->work);
-  }
-
-  // Then call notify() on all dependees (outs), and invoke() those that
-  // returned true.
-  // We buffer the node to invoke (toInvoke) so we can schedule() all but the
-  // last node to invoke(), and directly call the last invoke() on this thread.
-  // This is done to avoid the overheads of scheduling when a direct call would
-  // suffice.
-  NodeIndex toInvoke = InvalidNodeIndex;
-  for (NodeIndex idx : node->outs) {
-    if (notify(ctx, idx)) {
-      if (toInvoke != InvalidNodeIndex) {
-        wg->add(1);
-        // Schedule while promoting the WaitGroup capture from a pointer
-        // reference to a value. This ensures that the WaitGroup isn't dropped
-        // while in use.
-        schedule([this, ctx, toInvoke, wg = *wg]() mutable {
-          invoke(ctx, toInvoke, &wg);
-          wg.done();
-        });
-      }
-      toInvoke = idx;
+    // Run this node's work.
+    if (node->work) {
+      ctx->invoke(node->work);
     }
-  }
-  if (toInvoke != InvalidNodeIndex) {
-    invoke(ctx, toInvoke, wg);
+
+    // Then call notify() on all dependees (outs), and invoke() those that
+    // returned true.
+    // We buffer the node to invoke (toInvoke) so we can schedule() all but the
+    // last node to invoke(), and directly call the last invoke() on this thread.
+    // This is done to avoid the overheads of scheduling when a direct call would
+    // suffice.
+    NodeIndex toInvoke = InvalidNodeIndex;
+    for (NodeIndex idx : node->outs) {
+      if (notify(ctx, idx)) {
+        if (toInvoke != InvalidNodeIndex) {
+          wg->add(1);
+          // Schedule while promoting the WaitGroup capture from a pointer
+          // reference to a value. This ensures that the WaitGroup isn't dropped
+          // while in use.
+          schedule([this, ctx, toInvoke, wg = *wg]() mutable {
+            invoke(ctx, toInvoke, &wg);
+            wg.done();
+          });
+        }
+        toInvoke = idx;
+      }
+    }
+    if (toInvoke == InvalidNodeIndex) {
+      return;
+    }
+    nodeIdx = toInvoke;  // tail iteration
   }
 }
 

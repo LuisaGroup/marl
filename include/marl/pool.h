@@ -16,6 +16,7 @@
 #define marl_pool_h
 
 #include "conditionvariable.h"
+#include "debug.h"
 #include "memory.h"
 #include "mutex.h"
 
@@ -242,10 +243,19 @@ class BoundedPool : public Pool<T> {
     MARL_NO_EXPORT inline ~Storage();
     MARL_NO_EXPORT inline void return_(Item*) override;
 
+    // pushFree() pushes an item onto the free list.
+    // The mutex must be held by the caller.
+    MARL_NO_EXPORT inline void pushFree(Item*);
+
+    // returnUnused() returns a chain of items that were detached from the free
+    // list but never handed out to a borrower, and wakes every waiter.
+    MARL_NO_EXPORT inline void returnUnused(Item*);
+
     Item items[N];
     marl::mutex mutex;
     ConditionVariable returned;
     Item* free = nullptr;
+    size_t freeCount = 0;  // Number of items in the free list, guarded by mutex.
   };
   marl::shared_ptr<Storage> storage;
 };
@@ -260,6 +270,7 @@ BoundedPool<T, N, POLICY>::Storage::Storage(Allocator* allocator)
     items[i].next = this->free;
     this->free = &items[i];
   }
+  freeCount = static_cast<size_t>(N);
 }
 
 template <typename T, int N, PoolPolicy POLICY>
@@ -287,14 +298,64 @@ typename BoundedPool<T, N, POLICY>::Loan BoundedPool<T, N, POLICY>::borrow()
 template <typename T, int N, PoolPolicy POLICY>
 template <typename F>
 void BoundedPool<T, N, POLICY>::borrow(size_t n, const F& f) const {
-  marl::lock lock(storage->mutex);
-  for (size_t i = 0; i < n; i++) {
-    storage->returned.wait(lock, [&] { return storage->free != nullptr; });
-    auto item = storage->free;
-    storage->free = storage->free->next;
+  if (n == 0) {
+    return;
+  }
+  // A bounded pool only ever owns N items, so a request for more than that can
+  // never be satisfied: fail loudly instead of blocking forever below.
+  if (n > static_cast<size_t>(N)) {
+    MARL_ASSERT(false,
+                "BoundedPool::borrow() count (%zu) exceeds the pool capacity "
+                "(%d)",
+                n, int(N));
+    marl::fatal(
+        "BoundedPool::borrow() count (%zu) exceeds the pool capacity (%d)\n", n,
+        int(N));
+    return;
+  }
+  // Keep the storage alive: as no lock is held across f(), the callback is free
+  // to drop the last reference to the pool that owns this storage.
+  auto storage = this->storage;
+  Item* batch = nullptr;
+  {
+    // Detach the whole batch in a single critical section. Acquiring all n
+    // items all-or-nothing is what makes a borrower that needs several items
+    // unable to deadlock against another borrower (hold-and-wait): while it
+    // waits it holds nothing at all. The predicate is on the free count rather
+    // than on free != nullptr for the same reason.
+    marl::lock lock(storage->mutex);
+    storage->returned.wait(lock, [&] { return storage->freeCount >= n; });
+    for (size_t i = 0; i < n; i++) {
+      auto item = storage->free;
+      storage->free = item->next;
+      item->next = batch;
+      batch = item;
+    }
+    storage->freeCount -= n;
+  }
+  // Returns whatever is still detached but not yet handed out, in case an item
+  // constructor or the callback throws. (marl is built with exceptions
+  // disabled, but this header may be instantiated by code that is not.)
+  struct PutBack {
+    Storage* storage;
+    Item* items;
+    ~PutBack() {
+      if (items != nullptr) {
+        storage->returnUnused(items);
+      }
+    }
+  } putBack{storage.get(), batch};
+  // From here on no lock is held: constructing an item, invoking the callback
+  // and dropping a Loan (which returns the item to the pool) each take the
+  // storage mutex on their own, so the callback may drop loans, take the lock
+  // or borrow from this same pool re-entrantly without self-deadlocking.
+  while (batch != nullptr) {
+    auto item = batch;
     if (POLICY == PoolPolicy::Reconstruct) {
       item->construct();
     }
+    batch = item->next;
+    putBack.items = batch;
     f(std::move(Loan(item, storage)));
   }
 }
@@ -310,11 +371,32 @@ BoundedPool<T, N, POLICY>::tryBorrow() const {
     }
     item = storage->free;
     storage->free = storage->free->next;
+    storage->freeCount--;
   }
   if (POLICY == PoolPolicy::Reconstruct) {
     item->construct();
   }
   return marl::make_pair(Loan(item, storage), true);
+}
+
+template <typename T, int N, PoolPolicy POLICY>
+void BoundedPool<T, N, POLICY>::Storage::pushFree(Item* item) {
+  item->next = free;
+  free = item;
+  freeCount++;
+}
+
+template <typename T, int N, PoolPolicy POLICY>
+void BoundedPool<T, N, POLICY>::Storage::returnUnused(Item* chain) {
+  {
+    marl::lock lock(mutex);
+    while (chain != nullptr) {
+      auto item = chain;
+      chain = item->next;
+      pushFree(item);
+    }
+  }
+  returned.notify_all();
 }
 
 template <typename T, int N, PoolPolicy POLICY>
@@ -324,10 +406,12 @@ void BoundedPool<T, N, POLICY>::Storage::return_(Item* item) {
   }
   {
     marl::lock lock(mutex);
-    item->next = free;
-    free = item;
+    pushFree(item);
   }
-  returned.notify_one();
+  // notify_all(): borrowers can wait for different counts (borrow(n)), and a
+  // waiter whose predicate is still false consumes the notification, so
+  // notify_one() could leave a satisfiable borrower asleep forever.
+  returned.notify_all();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -407,23 +491,38 @@ Loan<T> UnboundedPool<T, POLICY>::borrow() const {
 template <typename T, PoolPolicy POLICY>
 template <typename F>
 inline void UnboundedPool<T, POLICY>::borrow(size_t n, const F& f) const {
-  marl::lock lock(storage->mutex);
+  if (n == 0) {
+    return;
+  }
+  // Keep the storage alive: no lock is held across f(), so the callback is free
+  // to drop the last reference to the pool that owns it.
+  auto storage = this->storage;
+  // This pool can always allocate another item, so borrowing one item at a time
+  // can never deadlock another borrower (no hold-and-wait) and it keeps the
+  // pool's high-water mark at the number of concurrently live loans, exactly as
+  // before. Each item is detached under the mutex and handed out after the mutex
+  // is released: constructing an item, invoking the callback and dropping a Loan
+  // (which returns the item to this same pool) all happen unlocked, so they can
+  // no longer self-deadlock on the storage mutex.
   for (size_t i = 0; i < n; i++) {
-    if (storage->free == nullptr) {
-      auto count = std::max<size_t>(storage->items.size(), 32);
-      for (size_t j = 0; j < count; j++) {
-        auto item = allocator->create<Item>();
-        if (POLICY == PoolPolicy::Preserve) {
-          item->construct();
+    Item* item = nullptr;
+    {
+      marl::lock lock(storage->mutex);
+      if (storage->free == nullptr) {
+        auto count = std::max<size_t>(storage->items.size(), 32);
+        for (size_t j = 0; j < count; j++) {
+          auto allocated = allocator->create<Item>();
+          if (POLICY == PoolPolicy::Preserve) {
+            allocated->construct();
+          }
+          storage->items.push_back(allocated);
+          allocated->next = storage->free;
+          storage->free = allocated;
         }
-        storage->items.push_back(item);
-        item->next = storage->free;
-        storage->free = item;
       }
+      item = storage->free;
+      storage->free = item->next;
     }
-
-    auto item = storage->free;
-    storage->free = storage->free->next;
     if (POLICY == PoolPolicy::Reconstruct) {
       item->construct();
     }

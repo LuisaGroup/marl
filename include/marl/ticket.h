@@ -178,29 +178,40 @@ Ticket Ticket::Queue::take() {
 
 template <typename F>
 void Ticket::Queue::take(size_t n, const F& f) {
-  Loan<Record> first, last;
+  if (n == 0) {
+    return;
+  }
+  // Keep the queue's shared state alive across the callbacks: f() runs with no
+  // lock held, so it may drop the last reference to this queue.
+  auto shared = this->shared;
   pool.borrow(n, [&](Loan<Record>&& record) {
     Loan<Record> rec = std::move(record);
     rec->shared = shared;
-    if (first.get() == nullptr) {
-      first = rec;
+    // Link the record into the queue *before* the caller's callback can see it.
+    // From the moment f() is invoked, the returned Ticket - or any other thread
+    // that it hands the Ticket to - may call done() at any time, and done()
+    // mutates prev, next and shared->tail. Linking first means done() can never
+    // race with take()'s list surgery, and a Record can never be re-linked into
+    // the queue after it has finished and been recycled by the pool.
+    {
+      marl::lock lock(shared->mutex);
+      rec->next = &shared->tail;
+      rec->prev = shared->tail.prev;
+      if (rec->prev != nullptr) {
+        rec->prev->next = rec.get();
+      }
+      shared->tail.prev = rec.get();
+      if (rec->prev == nullptr) {
+        // The record is now the head of the queue, so it is called immediately.
+        // No onCall() handler can have been registered yet, so this only sets
+        // isCalled (so a later onCall() is invoked straight away) and wakes any
+        // Ticket::wait()ers. callAndUnlock() releases the lock; if it does not
+        // (already called), the lock guard above releases it.
+        rec->callAndUnlock(lock);
+      }
     }
-    if (last.get() != nullptr) {
-      last->next = rec.get();
-      rec->prev = last.get();
-    }
-    last = rec;
-    f(std::move(Ticket(std::move(rec))));
+    f(Ticket(std::move(rec)));
   });
-  last->next = &shared->tail;
-  marl::lock lock(shared->mutex);
-  first->prev = shared->tail.prev;
-  shared->tail.prev = last.get();
-  if (first->prev == nullptr) {
-    first->callAndUnlock(lock);
-  } else {
-    first->prev->next = first.get();
-  }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

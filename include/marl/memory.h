@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include <array>
+#include <cstddef>  // std::ptrdiff_t
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -126,16 +127,22 @@ class Allocator {
   template <typename T>
   using unique_ptr = marl::unique_ptr<T, Deleter>;
 
-  ~Allocator() = default;
+  // Virtual so that a derived Allocator is destroyed correctly through an
+  // Allocator* (allocate()/free() are virtual, see below).
+  virtual ~Allocator() = default;
 
   // allocate() allocates memory from the allocator.
   // The returned Allocation::request field must be equal to the Request
   // parameter.
-  MARL_EXPORT Allocation allocate(const Allocation::Request&);
+  // allocate() and free() are virtual so that an Allocator supplied to marl
+  // (Config::allocator, WaitGroup's, ConditionVariable's, ... *) is actually
+  // used for the allocations marl makes on the caller's behalf, instead of
+  // silently falling back to the default implementation.
+  MARL_EXPORT virtual Allocation allocate(const Allocation::Request&);
 
   // free() frees the memory returned by allocate().
   // The Allocation must have all fields equal to those returned by allocate().
-  MARL_EXPORT void free(const Allocation&);
+  MARL_EXPORT virtual void free(const Allocation&);
 
   // create() allocates and constructs an object of type T, respecting the
   // alignment of the type.
@@ -258,7 +265,10 @@ struct StlAllocator {
   using reference = T&;
   using const_reference = const T&;
   using size_type = size_t;
-  using difference_type = size_t;
+  // difference_type must be signed: it is the type of `last - first` and of the
+  // counts used by <algorithm>/<memory> machinery. An unsigned type here breaks
+  // the C++ Allocator requirements (and std::allocator_traits).
+  using difference_type = std::ptrdiff_t;
 
   // An equivalent STL allocator for a different type.
   template <class U>
@@ -276,6 +286,18 @@ struct StlAllocator {
   // Returns the actual address of x even in presence of overloaded operator&.
   inline pointer address(reference x) const;
   inline const_pointer address(const_reference x) const;
+
+  // Two StlAllocators are equal when they wrap the same marl::Allocator.
+  // The C++ Allocator requirements require equality comparison (std::vector's
+  // move assignment and swap use it), and it must also work across rebinds.
+  template <typename U>
+  inline bool operator==(const StlAllocator<U>& other) const {
+    return allocator == other.allocator;
+  }
+  template <typename U>
+  inline bool operator!=(const StlAllocator<U>& other) const {
+    return allocator != other.allocator;
+  }
 
   // Allocates the memory for n objects of type T.
   // Does not actually construct the objects.

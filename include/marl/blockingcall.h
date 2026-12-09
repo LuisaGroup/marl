@@ -4,7 +4,7 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//    http://www.apache.org/licenses/LICENSE-2.0
+//     https://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -19,6 +19,8 @@
 #include "scheduler.h"
 #include "waitgroup.h"
 
+#include <memory>       // std::addressof
+#include <optional>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -26,20 +28,53 @@
 namespace marl {
 namespace detail {
 
+// BlockingCallStorage holds the result of a call made on another thread.
+//
+// The return value is constructed in-place (via std::optional::emplace) instead
+// of default-constructing it and assigning to it afterwards: a default
+// constructed result is not required, and neither is copy-assignability.
+// Reference return types are stored as a pointer.
+template <typename RETURN_TYPE>
+class BlockingCallStorage {
+ public:
+  template <typename V>
+  MARL_NO_EXPORT inline void emplace(V&& value) {
+    result.emplace(std::forward<V>(value));
+  }
+
+  MARL_NO_EXPORT inline RETURN_TYPE get() { return std::move(*result); }
+
+ private:
+  std::optional<RETURN_TYPE> result;
+};
+
+template <typename RETURN_TYPE>
+class BlockingCallStorage<RETURN_TYPE&> {
+ public:
+  MARL_NO_EXPORT inline void emplace(RETURN_TYPE& value) {
+    result = std::addressof(value);
+  }
+
+  MARL_NO_EXPORT inline RETURN_TYPE& get() { return *result; }
+
+ private:
+  RETURN_TYPE* result = nullptr;
+};
+
 template <typename RETURN_TYPE>
 class OnNewThread {
  public:
   template <typename F, typename... Args>
   MARL_NO_EXPORT inline static RETURN_TYPE call(F&& f, Args&&... args) {
-    RETURN_TYPE result;
+    BlockingCallStorage<RETURN_TYPE> result;
     WaitGroup wg(1);
     auto scheduler = Scheduler::get();
     auto thread = std::thread(
-        [&, wg](Args&&... args) {
+        [&, wg](auto&&... a) {
           if (scheduler != nullptr) {
             scheduler->bind();
           }
-          result = f(std::forward<Args>(args)...);
+          result.emplace(f(std::forward<decltype(a)>(a)...));
           if (scheduler != nullptr) {
             Scheduler::unbind();
           }
@@ -48,7 +83,7 @@ class OnNewThread {
         std::forward<Args>(args)...);
     wg.wait();
     thread.join();
-    return result;
+    return result.get();
   }
 };
 
@@ -60,11 +95,11 @@ class OnNewThread<void> {
     WaitGroup wg(1);
     auto scheduler = Scheduler::get();
     auto thread = std::thread(
-        [&, wg](Args&&... args) {
+        [&, wg](auto&&... a) {
           if (scheduler != nullptr) {
             scheduler->bind();
           }
-          f(std::forward<Args>(args)...);
+          f(std::forward<decltype(a)>(a)...);
           if (scheduler != nullptr) {
             Scheduler::unbind();
           }
@@ -94,10 +129,15 @@ class OnNewThread<void> {
 //          // result holds the return value of the blocking function call.
 //      });
 //  }
+//
+// Note that, exactly like std::thread, arguments are decay-copied into the
+// spawned thread, and are passed on to F as rvalues. Use std::ref() to pass a
+// reference. The return type may be void, a reference, or any type that is
+// movable or copyable (it is *not* required to be default constructible).
 template <typename F, typename... Args>
 MARL_NO_EXPORT auto inline blocking_call(F&& f, Args&&... args)
-    -> decltype(f(args...)) {
-  return detail::OnNewThread<decltype(f(args...))>::call(
+    -> std::invoke_result_t<F, Args...> {
+  return detail::OnNewThread<std::invoke_result_t<F, Args...>>::call(
       std::forward<F>(f), std::forward<Args>(args)...);
 }
 

@@ -47,7 +47,10 @@ class Scheduler {
   class Worker;
 
  public:
-  using TimePoint = std::chrono::system_clock::time_point;
+  // TimePoint is a *monotonic* time point: it is used for all the scheduler
+  // timeouts, so that a wall-clock adjustment (NTP step, DST, manual change)
+  // cannot make a timeout fire early or never fire at all.
+  using TimePoint = std::chrono::steady_clock::time_point;
   using Predicate = marl::function<bool()>;
   using ThreadInitializer = marl::function<void(int workerId)>;
 
@@ -463,7 +466,10 @@ class Scheduler {
 
     // waitForWork() blocks until new work is available, potentially calling
     // spinForWork().
-    void waitForWork() MARL_REQUIRES(work.mutex);
+    // Returns true if the caller is the fiber that is suspending (see suspend())
+    // and its own timeout expired while waiting: the fiber is then immediately
+    // runnable again and there is nothing to switch to.
+    bool waitForWork() MARL_REQUIRES(work.mutex);
 
     // spinForWork() attempts to steal work from another Worker, and keeps
     // the thread awake for a short duration. This reduces overheads of
@@ -472,7 +478,8 @@ class Scheduler {
 
     // enqueueFiberTimeouts() enqueues all the fibers that have finished
     // waiting.
-    void enqueueFiberTimeouts() MARL_REQUIRES(work.mutex);
+    // Returns true if the current fiber was one of them (see waitForWork()).
+    bool enqueueFiberTimeouts() MARL_REQUIRES(work.mutex);
 
     inline void changeFiberState(Fiber* fiber,
                                  Fiber::State from,
@@ -610,7 +617,9 @@ bool Scheduler::Fiber::wait(
     const Predicate& pred) {
   // Note: std::chrono::time_point_cast() cannot be used here: it requires both
   // time_points to use the same clock, so it would only accept timeouts of the
-  // scheduler's own (system) clock. Convert the timeout as a duration instead.
+  // scheduler's own (monotonic) clock. Convert the timeout as a duration
+  // instead, which also converts between the caller's clock (which may be any
+  // clock, e.g. a system_clock time_point or a steady one) and TimePoint.
   auto tp = TimePoint::clock::now() +
             std::chrono::duration_cast<typename TimePoint::duration>(
                 timeout - Clock::now());

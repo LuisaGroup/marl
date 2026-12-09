@@ -110,7 +110,12 @@ WaitGroup::Data::Data(Allocator* allocator) : cv(allocator) {}
 
 WaitGroup::WaitGroup(unsigned int initialCount /* = 0 */, bool reverse /* = 0*/,
                      Allocator* allocator /* = Allocator::Default */)
-    : data(marl::make_shared<Data>(allocator)) {
+    // NOTE: the Data object (and not just the ConditionVariable inside it) must be
+    // allocated through the supplied allocator: `marl::make_shared` is
+    // std::make_shared / eastl::make_shared and ignores it. Allocator::make_shared
+    // also stores the matching Allocator in the shared_ptr's deleter, so the
+    // memory is returned to the same allocator that provided it.
+    : data(allocator->make_shared<Data>(allocator)) {
   data->count = initialCount;
   data->inverse = reverse;
 }

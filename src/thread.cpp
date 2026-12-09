@@ -30,7 +30,6 @@ namespace marl { using std::sort; }
 #define WIN32_LEAN_AND_MEAN 1
 #endif
 #include <windows.h>
-#include <cstdlib>  // mbstowcs
 #undef max
 #elif defined(__APPLE__)
 #include <mach/thread_act.h>
@@ -90,20 +89,70 @@ struct ProcessorGroups {
 const ProcessorGroups& getProcessorGroups() {
   static ProcessorGroups groups = [] {
     ProcessorGroups out = {};
-    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX info[32] = {};
-    DWORD size = sizeof(info);
-    CHECK_WIN32(GetLogicalProcessorInformationEx(RelationGroup, info, &size));
-    DWORD count = size / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX);
-    for (DWORD i = 0; i < count; i++) {
-      if (info[i].Relationship == RelationGroup) {
-        auto groupCount = info[i].Group.ActiveGroupCount;
-        for (WORD groupIdx = 0; groupIdx < groupCount; groupIdx++) {
-          auto const& groupInfo = info[i].Group.GroupInfo[groupIdx];
-          out.groups[out.count++] = ProcessorGroup{
-              groupInfo.ActiveProcessorCount, groupInfo.ActiveProcessorMask};
-          MARL_ASSERT(out.count <= MaxGroupCount, "Group index overflow");
-        }
+
+    // GetLogicalProcessorInformationEx() returns a variable length list of
+    // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX records - neither the record count
+    // nor their total size can be assumed, and each record is only `Size` bytes
+    // long (not sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)). Query the
+    // required size first, then walk the returned buffer by `Size`.
+    DWORD size = 0;
+    if (!GetLogicalProcessorInformationEx(RelationGroup, nullptr, &size)) {
+      auto err = GetLastError();
+      MARL_ASSERT(err == ERROR_INSUFFICIENT_BUFFER,
+                  "GetLogicalProcessorInformationEx() failed with error: %d",
+                  (int)err);
+      if (err != ERROR_INSUFFICIENT_BUFFER) {
+        return out;
       }
+    }
+    MARL_ASSERT(size > 0, "GetLogicalProcessorInformationEx() returned no data");
+    if (size == 0) {
+      return out;
+    }
+
+    // The required size can still grow between the two calls, so retry a bounded
+    // number of times on ERROR_INSUFFICIENT_BUFFER (which updates `size`).
+    for (int attempt = 0; attempt < 8; attempt++) {
+      // uint64_t (rather than uint8_t) so that the buffer stays aligned for
+      // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX.
+      auto buffer = Allocator::Default->make_unique_n<uint64_t>(
+          (size + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+      auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(
+          buffer.get());
+      if (!GetLogicalProcessorInformationEx(RelationGroup, info, &size)) {
+        auto err = GetLastError();
+        MARL_ASSERT(err == ERROR_INSUFFICIENT_BUFFER,
+                    "GetLogicalProcessorInformationEx() failed with error: %d",
+                    (int)err);
+        if (err != ERROR_INSUFFICIENT_BUFFER) {
+          break;
+        }
+        continue;
+      }
+
+      for (DWORD offset = 0; offset < size;) {
+        auto* record = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(
+            reinterpret_cast<uint8_t*>(info) + offset);
+        if (record->Size < sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) ||
+            record->Size > size - offset) {
+          MARL_ASSERT(false, "Malformed SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX");
+          break;
+        }
+        if (record->Relationship == RelationGroup) {
+          auto groupCount = record->Group.ActiveGroupCount;
+          for (WORD groupIdx = 0; groupIdx < groupCount; groupIdx++) {
+            MARL_ASSERT(out.count < MaxGroupCount, "Group index overflow");
+            if (out.count >= MaxGroupCount) {
+              break;
+            }
+            auto const& groupInfo = record->Group.GroupInfo[groupIdx];
+            out.groups[out.count++] = ProcessorGroup{
+                groupInfo.ActiveProcessorCount, groupInfo.ActiveProcessorMask};
+          }
+        }
+        offset += record->Size;
+      }
+      return out;
     }
     return out;
   }();
@@ -142,13 +191,19 @@ Thread::Affinity Thread::Affinity::all(
   const auto& groups = getProcessorGroups();
   for (size_t groupIdx = 0; groupIdx < groups.count; groupIdx++) {
     const auto& group = groups.groups[groupIdx];
-    Core core;
+    Core core = {};
     core.windows.group = static_cast<decltype(Core::windows.group)>(groupIdx);
-    for (unsigned int coreIdx = 0; coreIdx < group.count; coreIdx++) {
-      if ((group.affinity >> coreIdx) & 1) {
-        core.windows.index = static_cast<decltype(core.windows.index)>(coreIdx);
-        affinity.cores.emplace_back(std::move(core));
+    // ActiveProcessorCount is only the number of enabled bits in
+    // ActiveProcessorMask - it is not the index of the highest enabled core, as
+    // the mask can have holes (e.g. some logical processors of the group are
+    // offline). Enumerate the enabled bits of the full KAFFINITY mask instead.
+    KAFFINITY mask = group.affinity;
+    for (size_t coreIdx = 0; mask != 0; coreIdx++, mask >>= 1) {
+      if ((mask & 1) == 0) {
+        continue;
       }
+      core.windows.index = static_cast<decltype(Core::windows.index)>(coreIdx);
+      affinity.cores.emplace_back(std::move(core));
     }
   }
 #elif defined(__linux__) && !defined(__ANDROID__)
@@ -156,11 +211,14 @@ Thread::Affinity Thread::Affinity::all(
   cpu_set_t cpuset;
   CPU_ZERO(&cpuset);
   if (pthread_getaffinity_np(thread, sizeof(cpu_set_t), &cpuset) == 0) {
-    int count = CPU_COUNT(&cpuset);
-    for (int i = 0; i < count; i++) {
-      Core core;
-      core.pthread.index = static_cast<uint16_t>(i);
-      affinity.cores.emplace_back(std::move(core));
+    // CPU_COUNT() only tells how many cores are allowed - not which ones - so
+    // every possible core index has to be tested with CPU_ISSET().
+    for (int i = 0; i < CPU_SETSIZE; i++) {
+      if (CPU_ISSET(i, &cpuset)) {
+        Core core;
+        core.pthread.index = static_cast<uint16_t>(i);
+        affinity.cores.emplace_back(std::move(core));
+      }
     }
   }
 #elif defined(__FreeBSD__)
@@ -168,11 +226,14 @@ Thread::Affinity Thread::Affinity::all(
   cpuset_t cpuset;
   CPU_ZERO(&cpuset);
   if (pthread_getaffinity_np(thread, sizeof(cpuset_t), &cpuset) == 0) {
-    int count = CPU_COUNT(&cpuset);
-    for (int i = 0; i < count; i++) {
-      Core core;
-      core.pthread.index = static_cast<uint16_t>(i);
-      affinity.cores.emplace_back(std::move(core));
+    // CPU_COUNT() only tells how many cores are allowed - not which ones - so
+    // every possible core index has to be tested with CPU_ISSET().
+    for (int i = 0; i < CPU_SETSIZE; i++) {
+      if (CPU_ISSET(i, &cpuset)) {
+        Core core;
+        core.pthread.index = static_cast<uint16_t>(i);
+        affinity.cores.emplace_back(std::move(core));
+      }
     }
   }
 #else
@@ -261,10 +322,14 @@ Thread::Affinity& Thread::Affinity::remove(const Thread::Affinity& other) {
   for (auto core : other.cores) {
     set.emplace(core);
   }
-  for (size_t i = 0; i < cores.size(); i++) {
+  for (size_t i = 0; i < cores.size();) {
     if (set.count(cores[i]) != 0) {
+      // Replace the removed core with the last one. Don't advance `i`: the core
+      // that was just moved into this slot still has to be inspected.
       cores[i] = cores.back();
       cores.resize(cores.size() - 1);
+    } else {
+      i++;
     }
   }
   marl::sort(cores.begin(), cores.end());
@@ -316,18 +381,34 @@ Thread::Thread(Affinity&& affinity, Func&& func) {
   impl = new Impl(std::move(func));
   impl->handle = CreateRemoteThreadEx(GetCurrentProcess(), nullptr, 0,
                                       &Impl::run, impl, 0, attributes, nullptr);
+  if (impl->handle == nullptr) {
+    // CreateRemoteThreadEx() failed: nothing will ever run impl->func, so release
+    // it and leave the Thread in the default (unjoinable) state.
+    auto err = GetLastError();
+    delete impl;
+    impl = nullptr;
+    MARL_FATAL("CreateRemoteThreadEx() failed with error: %d", (int)err);
+    (void)err;  // MARL_FATAL() is a no-op when MARL_DEBUG_ENABLED is 0.
+  }
 }
 
 Thread::~Thread() {
   if (impl) {
-    CloseHandle(impl->handle);
+    if (impl->handle != nullptr) {
+      CloseHandle(impl->handle);
+    }
     delete impl;
   }
 }
 
 void Thread::join() {
   MARL_ASSERT(impl != nullptr, "join() called on unjoinable thread");
-  WaitForSingleObject(impl->handle, INFINITE);
+  if (impl == nullptr) {
+    return;
+  }
+  if (impl->handle != nullptr) {
+    WaitForSingleObject(impl->handle, INFINITE);
+  }
 }
 
 void Thread::setName(const char* fmt, ...) {
@@ -341,12 +422,32 @@ void Thread::setName(const char* fmt, ...) {
   char name[1024];
   va_list vararg;
   va_start(vararg, fmt);
-  vsnprintf(name, sizeof(name), fmt, vararg);
+  auto length = vsnprintf(name, sizeof(name), fmt, vararg);
   va_end(vararg);
+  if (length < 0) {
+    // Encoding error: the contents of `name` are unspecified.
+    name[0] = '\0';
+  }
+
+  // Convert the UTF-8 name to UTF-16. mbstowcs() would depend on the C locale
+  // (which cannot represent non-ASCII names) and leaves the output buffer in an
+  // unspecified state on invalid input, which used to feed uninitialised data to
+  // SetThreadDescription().
+  DWORD flags = MB_ERR_INVALID_CHARS;
+  auto wlength = MultiByteToWideChar(CP_UTF8, flags, name, -1, nullptr, 0);
+  if (wlength <= 0) {
+    // Not valid UTF-8 (e.g. a Latin-1 encoded name): retry with a lossy
+    // conversion so the name is still displayed, with invalid bytes replaced.
+    flags = 0;
+    wlength = MultiByteToWideChar(CP_UTF8, flags, name, -1, nullptr, 0);
+  }
 
   wchar_t wname[1024];
-  mbstowcs(wname, name, 1024);
-  setThreadDescription(GetCurrentThread(), wname);
+  if (wlength > 0 &&
+      static_cast<size_t>(wlength) <= sizeof(wname) / sizeof(wname[0]) &&
+      MultiByteToWideChar(CP_UTF8, flags, name, -1, wname, wlength) == wlength) {
+    setThreadDescription(GetCurrentThread(), wname);
+  }
   MARL_NAME_THREAD("%s", name);
 }
 
@@ -411,7 +512,12 @@ Thread::~Thread() {
 }
 
 void Thread::join() {
-  impl->thread.join();
+  if (impl == nullptr) {
+    return;
+  }
+  if (impl->thread.joinable()) {
+    impl->thread.join();
+  }
   delete impl;
   impl = nullptr;
 }
@@ -445,8 +551,29 @@ Thread::Thread(Thread&& rhs) : impl(rhs.impl) {
 }
 
 Thread& Thread::operator=(Thread&& rhs) {
+  if (this == &rhs) {
+    // Self move-assignment must leave the object untouched.
+    return *this;
+  }
   if (impl) {
+    // Release the thread currently owned by this object before taking over the
+    // one from rhs. It has to be joined, not just deleted: destroying a joinable
+    // std::thread calls std::terminate(), and the Windows Impl owns a thread
+    // HANDLE that has to be closed - and whose thread still runs code out of the
+    // Impl that would otherwise be freed underneath it.
+#if defined(_WIN32)
+    if (impl->handle != nullptr) {
+      WaitForSingleObject(impl->handle, INFINITE);
+      CloseHandle(impl->handle);
+      impl->handle = nullptr;
+    }
     delete impl;
+#else
+    if (impl->thread.joinable()) {
+      impl->thread.join();
+    }
+    delete impl;
+#endif
     impl = nullptr;
   }
   impl = rhs.impl;
