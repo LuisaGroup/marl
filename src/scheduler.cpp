@@ -67,10 +67,10 @@ inline void nop() {
 #endif
 }
 
-// pause() emits the architecture's spin-wait hint. Unlike nop() it tells the
+// spinPause() emits the architecture's spin-wait hint. Unlike nop() it tells the
 // processor that this thread is spinning, so it stops speculating deeper, frees
 // its issue slots for a sibling SMT thread and saves power.
-inline void pause() {
+inline void spinPause() {
 #if defined(_MSC_VER)
 #if defined(_M_ARM64) || defined(_M_ARM)
   __yield();
@@ -283,7 +283,7 @@ void Scheduler::enqueue(Task&& task) {
       // routed to, nor the shutdown handling above.
       if (++failedAttempts > 4) {
         if (failedAttempts < 64) {
-          pause();
+          spinPause();
         } else {
           // Contended for a long time: let the thread that holds the worker
           // lock run before trying again.
@@ -849,7 +849,7 @@ void Scheduler::Worker::spinForWork() {
       // unchanged: it is bounded by the deadline above. The counter is polled
       // with a relaxed load as this loop only needs to eventually observe new
       // work (it is re-checked with the queue lock held afterwards).
-      pause();
+      spinPause();
       if (work.num.load(std::memory_order_relaxed) > 0) {
         return;
       }
