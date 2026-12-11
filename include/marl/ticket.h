@@ -67,6 +67,8 @@ class Ticket {
   // Queue hands out Tickets.
   class Queue {
    public:
+    MARL_NO_EXPORT inline Queue();
+
     // take() returns a single ticket from the queue.
     MARL_NO_EXPORT inline Ticket take();
 
@@ -85,7 +87,7 @@ class Ticket {
     MARL_NO_EXPORT inline void take(size_t count, const F& f);
 
    private:
-    marl::shared_ptr<Shared> shared = marl::make_shared<Shared>();
+    marl::shared_ptr<Shared> shared;
     UnboundedPool<Record> pool;
   };
 
@@ -177,6 +179,10 @@ void Ticket::onCall(Function&& f) const {
 ////////////////////////////////////////////////////////////////////////////////
 // Ticket::Queue
 ////////////////////////////////////////////////////////////////////////////////
+
+// Instantiate make_shared after Shared and Record are complete. EASTL checks
+// constructibility, and GCC cannot do so from the enclosing class definition.
+Ticket::Queue::Queue() : shared(marl::make_shared<Shared>()) {}
 
 Ticket Ticket::Queue::take() {
   Ticket out;
